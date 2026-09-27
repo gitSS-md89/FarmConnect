@@ -150,7 +150,7 @@ class GoogleSessionIn(BaseModel):
 class FarmIn(BaseModel):
     name: str = Field(..., min_length=1, max_length=MAX_NAME)
     location: Optional[str] = Field(None, max_length=MAX_NAME)
-    size_acres: Optional[float] = None
+    size_acres: Optional[float] = Field(None, ge=0)
     description: Optional[str] = Field(None, max_length=MAX_TEXT)
     currency: Optional[str] = Field(None, max_length=8)
     default_unit: Optional[str] = Field(None, max_length=24)
@@ -158,7 +158,7 @@ class FarmIn(BaseModel):
 class FarmUpdateIn(BaseModel):
     name: Optional[str] = Field(None, min_length=1, max_length=MAX_NAME)
     location: Optional[str] = Field(None, max_length=MAX_NAME)
-    size_acres: Optional[float] = None
+    size_acres: Optional[float] = Field(None, ge=0)
     description: Optional[str] = Field(None, max_length=MAX_TEXT)
     currency: Optional[str] = Field(None, max_length=8)
     default_unit: Optional[str] = Field(None, max_length=24)
@@ -173,9 +173,9 @@ class ProduceIn(BaseModel):
     farm_id: str = Field(..., max_length=64)
     name: str = Field(..., min_length=1, max_length=MAX_NAME)
     category: str = Field(..., min_length=1, max_length=64)
-    quantity: float
+    quantity: float = Field(..., ge=0)
     unit: Optional[str] = Field(None, max_length=24)
-    low_stock_threshold: Optional[float] = 0
+    low_stock_threshold: Optional[float] = Field(0, ge=0)
     notes: Optional[str] = Field(None, max_length=MAX_TEXT)
 
 class SellerIn(BaseModel):
@@ -198,7 +198,7 @@ class SaleIn(BaseModel):
 class InvestmentIn(BaseModel):
     farm_id: str = Field(..., max_length=64)
     category: str = Field(..., min_length=1, max_length=64)
-    amount: float
+    amount: float = Field(..., gt=0)
     currency: Optional[str] = Field(None, max_length=8)
     description: Optional[str] = Field(None, max_length=MAX_TEXT)
 
@@ -266,15 +266,25 @@ LOCATION_TO_CURRENCY = [
     (["ghana", "accra"], "GHS"),
 ]
 
+_CURRENCY_PATTERNS = [
+    (re.compile(r"(?<![a-z])" + re.escape(kw.strip()) + r"(?![a-z])"), code)
+    for keywords, code in LOCATION_TO_CURRENCY
+    for kw in keywords
+]
+
 def detect_currency(location: Optional[str]) -> Optional[str]:
+    """Match whole words only, and prefer the right-most match, since locations
+    are usually written "City, Region, Country" (e.g. "New South Wales, Australia")."""
     if not location:
         return None
     low = location.lower()
-    for keywords, code in LOCATION_TO_CURRENCY:
-        for kw in keywords:
-            if kw in low:
-                return code
-    return None
+    best = None  # (end_pos, length, code)
+    for pat, code in _CURRENCY_PATTERNS:
+        for m in pat.finditer(low):
+            cand = (m.end(), m.end() - m.start(), code)
+            if best is None or cand[:2] > best[:2]:
+                best = cand
+    return best[2] if best else None
 
 # Approximate FX rates: base = USD. Rate = how many <CUR> per 1 USD.
 FX_RATES_PER_USD = {
@@ -733,8 +743,9 @@ async def dashboard(period: Literal['daily', 'weekly', 'monthly'] = 'monthly',
 
     # By category (sales) — converted
     by_category: dict = {}
+    produce_by_id = {p.get('produce_id'): p for p in produce}
     for s in sales:
-        prod = next((p for p in produce if p.get('produce_id') == s.get('produce_id')), None)
+        prod = produce_by_id.get(s.get('produce_id'))
         cat = prod.get('category', 'Other') if prod else 'Other'
         conv = convert_amount(s.get('total', 0), s.get('currency', 'USD'), target)
         by_category[cat] = round(by_category.get(cat, 0) + conv, 2)
@@ -840,13 +851,17 @@ async def assistant_chat(body: ChatIn, authorization: Optional[str] = Header(Non
         recent_sales = await db.sales.find({"owner_id": user['user_id']}, {"_id": 0}).sort("sold_at", -1).to_list(10)
         recent_invest = await db.investments.find({"owner_id": user['user_id']}, {"_id": 0}).sort("invested_at", -1).to_list(10)
 
+        target = user.get('primary_currency', 'USD')
+        sym = CURRENCY_SYMBOLS.get(target, target + ' ')
+        rev = sum(convert_amount(s.get('total', 0), s.get('currency', 'USD'), target) for s in recent_sales)
+        inv = sum(convert_amount(i.get('amount', 0), i.get('currency', 'USD'), target) for i in recent_invest)
         context = (
             f"[Farmer: {user.get('name','')}]"
             f"\nFarms ({len(farms)}): " + ", ".join(f.get('name','?') for f in farms) +
             f"\nProduce items: {len(produce)}. Categories: " +
             ", ".join(sorted({p.get('category','?') for p in produce})) +
-            f"\nRecent sales revenue: ${sum(s.get('total',0) for s in recent_sales):.2f}" +
-            f"\nRecent investments: ${sum(i.get('amount',0) for i in recent_invest):.2f}"
+            f"\nRecent sales revenue (last 10): {sym}{rev:.2f}" +
+            f"\nRecent investments (last 10): {sym}{inv:.2f}"
         )
         full_message = context + "\n\nQ: " + body.message
 
@@ -871,7 +886,7 @@ async def assistant_chat(body: ChatIn, authorization: Optional[str] = Header(Non
             raise last_err if last_err else RuntimeError('LLM failed')
     except Exception as e:
         logging.exception('assistant error')
-        raise HTTPException(500, f'AI error: {str(e)[:200]}')
+        raise HTTPException(500, 'The AI assistant is unavailable right now. Please try again.')
 
     await db.chat_messages.insert_one({
         "session_id": session_id,
@@ -932,15 +947,24 @@ async def create_post(body: PostIn, authorization: Optional[str] = Header(None))
 
 @api_router.get('/community/posts')
 async def list_posts(authorization: Optional[str] = Header(None)):
-    await get_current_user(authorization)
+    user = await get_current_user(authorization)
     posts = await db.posts.find({}, {"_id": 0}).sort("created_at", -1).to_list(100)
+    for p in posts:
+        p['liked_by_me'] = user['user_id'] in (p.pop('liked_by', None) or [])
     return posts
 
 @api_router.post('/community/posts/{post_id}/like')
 async def like_post(post_id: str, authorization: Optional[str] = Header(None)):
-    await get_current_user(authorization)
-    await db.posts.update_one({"post_id": post_id}, {"$inc": {"likes": 1}})
-    return {"ok": True}
+    user = await get_current_user(authorization)
+    r = await db.posts.update_one(
+        {"post_id": post_id, "liked_by": {"$ne": user['user_id']}},
+        {"$addToSet": {"liked_by": user['user_id']}, "$inc": {"likes": 1}},
+    )
+    if r.matched_count == 0:
+        if not await db.posts.find_one({"post_id": post_id}, {"_id": 1}):
+            raise HTTPException(404, 'Post not found')
+        return {"ok": True, "already_liked": True}
+    return {"ok": True, "already_liked": False}
 
 # ==================== Marketplace (Mock) ====================
 
