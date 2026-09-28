@@ -17,7 +17,6 @@ from typing import List, Optional, Literal
 from datetime import datetime, timezone, timedelta
 
 import time
-from collections import defaultdict, deque
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
@@ -27,6 +26,11 @@ MONGO_URL = os.environ['MONGO_URL']
 DB_NAME = os.environ['DB_NAME']
 JWT_SECRET = os.environ['JWT_SECRET']  # required — fail closed if missing
 EMERGENT_LLM_KEY = os.environ.get('EMERGENT_LLM_KEY', '')
+APP_ENV = os.environ.get('APP_ENV', 'development').lower()
+IS_PROD = APP_ENV == 'production'
+TRUSTED_PROXY_HOPS = int(os.environ.get('TRUSTED_PROXY_HOPS', '1'))
+if IS_PROD and len(JWT_SECRET) < 32:
+    raise RuntimeError('JWT_SECRET must be at least 32 characters in production')
 JWT_ALGO = 'HS256'
 JWT_TTL_DAYS = 7  # shortened from 30
 
@@ -58,20 +62,33 @@ def verify_password(pw: str, hashed: str) -> bool:
     except Exception:
         return False
 
-# ---- Rate limiting (in-memory sliding window) ----
-_RL_BUCKETS: dict = defaultdict(deque)
+# ---- Client IP (behind a reverse proxy) ----
+def client_ip(request: Request) -> str:
+    """Real client IP. Behind a proxy, request.client.host is the proxy itself, so
+    every user would share one rate-limit bucket. We read X-Forwarded-For and take the
+    entry added by our own trusted proxy (TRUSTED_PROXY_HOPS from the right), which a
+    client cannot spoof. Set TRUSTED_PROXY_HOPS=0 when running without a proxy."""
+    xff = request.headers.get('x-forwarded-for', '')
+    if TRUSTED_PROXY_HOPS > 0 and xff:
+        parts = [p.strip() for p in xff.split(',') if p.strip()]
+        if parts:
+            return parts[max(0, len(parts) - TRUSTED_PROXY_HOPS)]
+    return request.client.host if request.client else 'unknown'
 
-def rate_limit(key: str, max_calls: int, window_seconds: int):
-    """Raise 429 if the key exceeded max_calls within the window."""
-    now = time.monotonic()
-    dq = _RL_BUCKETS[key]
-    cutoff = now - window_seconds
-    while dq and dq[0] < cutoff:
-        dq.popleft()
-    if len(dq) >= max_calls:
-        retry = int(window_seconds - (now - dq[0])) + 1
+# ---- Rate limiting (fixed window, stored in Mongo so all workers share it) ----
+async def rate_limit(key: str, max_calls: int, window_seconds: int):
+    """Raise 429 if the key exceeded max_calls within the current window."""
+    now = time.time()
+    window_start = int(now // window_seconds) * window_seconds
+    doc = await db.rate_limits.find_one_and_update(
+        {"key": f"{key}:{window_start}"},
+        {"$inc": {"count": 1},
+         "$setOnInsert": {"expires_at": datetime.fromtimestamp(window_start + window_seconds, timezone.utc)}},
+        upsert=True, return_document=True,
+    )
+    if doc and doc.get('count', 0) > max_calls:
+        retry = int(window_start + window_seconds - now) + 1
         raise HTTPException(status_code=429, detail=f"Too many requests. Retry in {retry}s.")
-    dq.append(now)
 
 async def daily_quota(user_id: str, feature: str, limit: int):
     """Persistent per-user daily counter; raise 429 when exceeded."""
@@ -343,6 +360,15 @@ async def startup():
     await db.investments.create_index([("farm_id", 1), ("invested_at", -1)])
     await db.rate_quotas.create_index("key", unique=True)
     await db.rate_quotas.create_index("created_at", expireAfterSeconds=48 * 3600)
+    await db.rate_limits.create_index("key", unique=True)
+    await db.rate_limits.create_index("expires_at", expireAfterSeconds=0)
+    # Owner-scoped list queries (previously full collection scans)
+    await db.produce.create_index([("owner_id", 1), ("created_at", -1)])
+    await db.sellers.create_index([("owner_id", 1), ("created_at", -1)])
+    await db.sales.create_index([("owner_id", 1), ("sold_at", -1)])
+    await db.investments.create_index([("owner_id", 1), ("invested_at", -1)])
+    await db.chat_messages.create_index([("user_id", 1), ("session_id", 1), ("created_at", 1)])
+    await db.posts.create_index([("created_at", -1)])
     # Migration: ensure every existing user has token_version
     await db.users.update_many(
         {"token_version": {"$exists": False}},
@@ -353,8 +379,9 @@ async def startup():
 
 @api_router.post('/auth/register', response_model=AuthOut)
 async def register(request: Request, body: RegisterIn):
-    ip = request.client.host if request.client else 'unknown'
-    rate_limit(f"register:{ip}", max_calls=5, window_seconds=3600)
+    ip = client_ip(request)
+    # Mobile carriers put many users behind one IP (CGNAT), so the per-IP cap is generous.
+    await rate_limit(f"register:{ip}", max_calls=20, window_seconds=3600)
     existing = await db.users.find_one({"email": body.email.lower()})
     if existing:
         raise HTTPException(400, 'Registration failed')  # neutral (no enum leak)
@@ -378,10 +405,10 @@ async def register(request: Request, body: RegisterIn):
 
 @api_router.post('/auth/login', response_model=AuthOut)
 async def login(request: Request, body: LoginIn):
-    ip = request.client.host if request.client else 'unknown'
+    ip = client_ip(request)
     email_key = body.email.lower()
-    rate_limit(f"login:{ip}", max_calls=10, window_seconds=900)          # 10 attempts / 15 min per IP
-    rate_limit(f"login-email:{email_key}", max_calls=8, window_seconds=900)  # 8 per email / 15 min
+    await rate_limit(f"login:{ip}", max_calls=30, window_seconds=900)           # 30 attempts / 15 min per IP
+    await rate_limit(f"login-email:{email_key}", max_calls=8, window_seconds=900)  # 8 per email / 15 min
     user = await db.users.find_one({"email": email_key}, {"_id": 0})
     if not user or not user.get('password_hash') or not verify_password(body.password, user['password_hash']):
         raise HTTPException(401, 'Invalid email or password')
@@ -823,7 +850,7 @@ async def assistant_chat(body: ChatIn, authorization: Optional[str] = Header(Non
         raise HTTPException(500, 'AI key not configured')
 
     # Rate limit: 10 messages / minute, 100 / day
-    rate_limit(f"chat:{user['user_id']}", max_calls=10, window_seconds=60)
+    await rate_limit(f"chat:{user['user_id']}", max_calls=10, window_seconds=60)
     await daily_quota(user['user_id'], 'assistant_chat', 100)
 
     session_id = body.session_id or uid('chat')
@@ -1011,6 +1038,9 @@ app.include_router(api_router)
 # so wildcard origins remain safe. Set FRONTEND_ORIGINS env (comma-separated) to lock down further.
 _allowed_origins_env = os.environ.get('FRONTEND_ORIGINS', '').strip()
 _allowed_origins = [o.strip() for o in _allowed_origins_env.split(',') if o.strip()] if _allowed_origins_env else ["*"]
+if IS_PROD and "*" in _allowed_origins:
+    # Native apps send no Origin header, so this only affects the web build.
+    raise RuntimeError('Set FRONTEND_ORIGINS (comma-separated web origins) in production')
 app.add_middleware(
     CORSMiddleware,
     allow_credentials=False,
