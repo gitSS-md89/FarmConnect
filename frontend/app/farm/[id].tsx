@@ -5,7 +5,7 @@ import {
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
-import * as ImagePicker from 'expo-image-picker';
+import { pickImage } from '@/src/lib/image';
 import { useTheme } from '@/src/theme/ThemeContext';
 import { api } from '@/src/lib/api';
 import { fmt, symbol, detectCurrency, POPULAR_CURRENCIES, CURRENCY_SYMBOLS, UNITS, convert } from '@/src/lib/currency';
@@ -684,16 +684,11 @@ function FarmSettingsModal({ visible, farm, onClose, onSaved }: any) {
 
   const pickLogo = async () => {
     setErr(null);
-    const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
-    if (!perm.granted) { setErr('Photo library permission needed'); return; }
     setUploadingLogo(true);
     try {
-      const r = await ImagePicker.launchImageLibraryAsync({
-        mediaTypes: ImagePicker.MediaTypeOptions.Images, quality: 0.5, allowsEditing: true, aspect: [1, 1], base64: true,
-      });
-      if (!r.canceled && r.assets?.[0]?.base64) {
-        setLogo(`data:image/jpeg;base64,${r.assets[0].base64}`);
-      }
+      const picked = await pickImage({ aspect: [1, 1], maxSize: 512 });
+      if (picked && 'error' in picked) setErr(picked.error);
+      else if (picked) setLogo(picked.dataUrl);
     } finally { setUploadingLogo(false); }
   };
 

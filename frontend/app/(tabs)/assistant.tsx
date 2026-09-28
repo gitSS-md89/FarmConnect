@@ -1,11 +1,11 @@
 import React, { useCallback, useRef, useState } from 'react';
 import {
   View, Text, ScrollView, TextInput, Pressable, StyleSheet, KeyboardAvoidingView, Platform,
-  ActivityIndicator, Image,
+  ActivityIndicator, Image, Alert,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import * as ImagePicker from 'expo-image-picker';
+import { pickImage } from '@/src/lib/image';
 import { useTheme } from '@/src/theme/ThemeContext';
 import { api } from '@/src/lib/api';
 import { ScreenHeader } from '@/src/ui/components';
@@ -30,17 +30,22 @@ export default function Assistant() {
   const [busy, setBusy] = useState(false);
   const scrollRef = useRef<ScrollView>(null);
 
-  const pick = useCallback(async () => {
-    const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
-    if (!perm.granted) return;
-    const r = await ImagePicker.launchImageLibraryAsync({
-      mediaTypes: ImagePicker.MediaTypeOptions.Images, quality: 0.7, base64: true,
-    });
-    if (!r.canceled && r.assets?.[0]?.base64) {
-      setImage(r.assets[0].base64);
-      setImagePreview(r.assets[0].uri);
-    }
+  const pickFrom = useCallback(async (source: 'camera' | 'library') => {
+    const picked = await pickImage({ source, maxSize: 1280, quality: 0.75 });
+    if (!picked) return;
+    if ('error' in picked) { Alert.alert('Photo', picked.error); return; }
+    setImage(picked.base64);
+    setImagePreview(picked.uri);
   }, []);
+
+  const pick = useCallback(() => {
+    if (Platform.OS === 'web') { pickFrom('library'); return; }
+    Alert.alert('Add a photo', 'Show the leaf, fruit or soil up close for the best diagnosis.', [
+      { text: 'Take photo', onPress: () => pickFrom('camera') },
+      { text: 'Choose from library', onPress: () => pickFrom('library') },
+      { text: 'Cancel', style: 'cancel' },
+    ]);
+  }, [pickFrom]);
 
   const send = async () => {
     const text = input.trim();

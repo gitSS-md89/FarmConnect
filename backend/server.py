@@ -37,6 +37,14 @@ EMAIL_FROM = os.environ.get('EMAIL_FROM', 'Farm Hand <no-reply@example.com>')
 APP_ENV = os.environ.get('APP_ENV', 'development').lower()
 IS_PROD = APP_ENV == 'production'
 TRUSTED_PROXY_HOPS = int(os.environ.get('TRUSTED_PROXY_HOPS', '1'))
+# If your host/CDN sets a single trusted client-IP header (Cloudflare: cf-connecting-ip,
+# Render/Akamai: true-client-ip), name it here and it takes precedence over X-Forwarded-For.
+CLIENT_IP_HEADER = os.environ.get('CLIENT_IP_HEADER', '').strip().lower()
+SENTRY_DSN = os.environ.get('SENTRY_DSN', '')
+if SENTRY_DSN:
+    import sentry_sdk
+    sentry_sdk.init(dsn=SENTRY_DSN, environment=APP_ENV, send_default_pii=False,
+                    traces_sample_rate=float(os.environ.get('SENTRY_TRACES_SAMPLE_RATE', '0.1')))
 if IS_PROD and len(JWT_SECRET) < 32:
     raise RuntimeError('JWT_SECRET must be at least 32 characters in production')
 JWT_ALGO = 'HS256'
@@ -76,6 +84,10 @@ def client_ip(request: Request) -> str:
     every user would share one rate-limit bucket. We read X-Forwarded-For and take the
     entry added by our own trusted proxy (TRUSTED_PROXY_HOPS from the right), which a
     client cannot spoof. Set TRUSTED_PROXY_HOPS=0 when running without a proxy."""
+    if CLIENT_IP_HEADER:
+        v = request.headers.get(CLIENT_IP_HEADER, '').strip()
+        if v:
+            return v
     xff = request.headers.get('x-forwarded-for', '')
     if TRUSTED_PROXY_HOPS > 0 and xff:
         parts = [p.strip() for p in xff.split(',') if p.strip()]
@@ -1459,6 +1471,23 @@ async def unsubscribe(authorization: Optional[str] = Header(None)):
 @api_router.get('/')
 async def root():
     return {"service": "Farm Hand API", "ok": True}
+
+@api_router.get('/health')
+async def health():
+    """Used by the host's health check: fails if MongoDB is unreachable."""
+    try:
+        await db.command('ping')
+    except Exception:
+        raise HTTPException(503, 'database unavailable')
+    return {"ok": True}
+
+@api_router.get('/admin/client-ip')
+async def admin_client_ip(request: Request, authorization: Optional[str] = Header(None)):
+    """After deploying, open this as an admin to check rate limits see your real IP."""
+    await require_admin(authorization)
+    return {"client_ip": client_ip(request), "x_forwarded_for": request.headers.get('x-forwarded-for'),
+            "peer": request.client.host if request.client else None,
+            "headers": {k: v for k, v in request.headers.items() if 'ip' in k or 'forward' in k}}
 
 app.include_router(api_router)
 
