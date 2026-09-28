@@ -1,4 +1,4 @@
-import server
+from farmhand import core
 
 
 def test_client_ip_uses_trusted_proxy_entry():
@@ -7,10 +7,10 @@ def test_client_ip_uses_trusted_proxy_entry():
             self.headers = {'x-forwarded-for': xff} if xff else {}
             self.client = type('C', (), {'host': host})()
     # One trusted hop: the proxy appended the real client IP as the last entry.
-    assert server.client_ip(R('1.1.1.1')) == '1.1.1.1'
+    assert core.client_ip(R('1.1.1.1')) == '1.1.1.1'
     # A spoofed left-most value is ignored.
-    assert server.client_ip(R('6.6.6.6, 2.2.2.2')) == '2.2.2.2'
-    assert server.client_ip(R('')) == '10.0.0.1'
+    assert core.client_ip(R('6.6.6.6, 2.2.2.2')) == '2.2.2.2'
+    assert core.client_ip(R('')) == '10.0.0.1'
 
 
 def test_register_rate_limit_is_per_client_ip(client):

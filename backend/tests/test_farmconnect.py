@@ -6,7 +6,6 @@ emergentintegrations).
 """
 import base64
 import os
-import time
 import uuid
 import io
 import pytest

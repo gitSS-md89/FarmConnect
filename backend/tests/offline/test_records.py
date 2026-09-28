@@ -1,5 +1,6 @@
 import asyncio
-import server
+from farmhand import currency
+from farmhand.routers import records
 
 
 def sell(client, farm, qty, rate=10):
@@ -70,7 +71,7 @@ def test_csv_export(client, farm):
 
 
 def test_csv_formula_injection_neutralised():
-    out = server._csv([{'a': '=cmd()', 'b': 'ok'}], ['a', 'b'])
+    out = records._csv([{'a': '=cmd()', 'b': 'ok'}], ['a', 'b'])
     assert "'=cmd()" in out
 
 
@@ -93,15 +94,15 @@ def test_live_fx_rates_applied_and_cached(db, monkeypatch):
         async def __aenter__(self): return self
         async def __aexit__(self, *a): pass
         async def get(self, url): return Resp()
-    monkeypatch.setattr(server.httpx, 'AsyncClient', FakeClient)
-    monkeypatch.setitem(server.FX_RATES_PER_USD, 'INR', 83.0)
+    monkeypatch.setattr(currency.httpx, 'AsyncClient', FakeClient)
+    monkeypatch.setitem(currency.FX_RATES_PER_USD, 'INR', 83.0)
     loop = asyncio.new_event_loop()
-    loop.run_until_complete(server._refresh_fx())
-    assert server.FX_RATES_PER_USD['INR'] == 90.0 and 'XXX' not in server.FX_RATES_PER_USD
-    assert server.convert_amount(90, 'INR', 'USD') == 1.0
+    loop.run_until_complete(currency._refresh_fx())
+    assert currency.FX_RATES_PER_USD['INR'] == 90.0 and 'XXX' not in currency.FX_RATES_PER_USD
+    assert currency.convert_amount(90, 'INR', 'USD') == 1.0
     assert loop.run_until_complete(db.fx_rates.find_one({'_id': 'USD'}))['rates']['INR'] == 90.0
-    server.FX_RATES_PER_USD['INR'] = 83.0
-    server.FX_RATES_PER_USD['EUR'] = 0.92
+    currency.FX_RATES_PER_USD['INR'] = 83.0
+    currency.FX_RATES_PER_USD['EUR'] = 0.92
 
 
 def test_timestamps_are_utc_aware(client, farm):

@@ -2,7 +2,7 @@ import os
 import sys
 import asyncio
 import importlib
-import server
+from farmhand import config as cfg, core
 from .test_account_and_community import PNG
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..', 'scripts'))
@@ -17,9 +17,9 @@ def test_migrate_images(db, monkeypatch):
 
     class FakeS3:
         def put_object(self, **kw): uploaded.append(kw['Key'])
-    monkeypatch.setattr(server, 'S3_BUCKET', 'b')
-    monkeypatch.setattr(server, 'S3_PUBLIC_BASE_URL', 'https://img.example.com')
-    monkeypatch.setattr(server, '_s3', FakeS3())
+    monkeypatch.setattr(cfg, 'S3_BUCKET', 'b')
+    monkeypatch.setattr(cfg, 'S3_PUBLIC_BASE_URL', 'https://img.example.com')
+    monkeypatch.setattr(core, '_s3', FakeS3())
     loop = asyncio.new_event_loop()
     loop.run_until_complete(db.users.insert_one({'user_id': 'u_1', 'picture': 'data:image/png;base64,' + PNG}))
     loop.run_until_complete(db.posts.insert_one({'post_id': 'po_1', 'user_id': 'u_1', 'image_base64': PNG}))

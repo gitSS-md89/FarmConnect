@@ -7,6 +7,7 @@ COPY requirements.txt .
 RUN pip install -r requirements.txt
 
 COPY server.py .
+COPY farmhand ./farmhand
 COPY scripts ./scripts
 
 RUN useradd --create-home app && chown -R app /app

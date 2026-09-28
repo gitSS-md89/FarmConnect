@@ -4,7 +4,6 @@ Run:  cd backend && pytest tests/offline -q
 """
 import os
 import sys
-import asyncio
 
 os.environ.setdefault('MONGO_URL', 'mongodb://localhost:27017')
 os.environ.setdefault('DB_NAME', 'farmhand_test')
@@ -18,14 +17,15 @@ from mongomock_motor import AsyncMongoMockClient
 from fastapi.testclient import TestClient
 
 import server
+from farmhand import core
 
 
 @pytest.fixture()
 def db():
     mock = AsyncMongoMockClient(tz_aware=True)
-    server.client = mock
-    server.db = mock['farmhand_test']
-    yield server.db
+    core.client = mock
+    core.db = mock['farmhand_test']
+    yield core.db
 
 
 @pytest.fixture()

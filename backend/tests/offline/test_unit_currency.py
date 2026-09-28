@@ -3,9 +3,9 @@ import os, sys
 os.environ.setdefault('MONGO_URL', 'mongodb://localhost:27017')
 os.environ.setdefault('DB_NAME', 'test')
 os.environ.setdefault('JWT_SECRET', 'test')
-sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 import pytest
-from server import detect_currency, convert_amount
+from farmhand.currency import detect_currency, convert_amount
 
 @pytest.mark.parametrize("loc,expected", [
     ("Cupertino, California", "USD"),        # used to match "up" -> INR

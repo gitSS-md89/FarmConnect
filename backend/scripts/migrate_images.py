@@ -11,7 +11,7 @@ import sys
 import os
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import server  # noqa: E402
+from farmhand import config as cfg, core  # noqa: E402
 
 TARGETS = [
     # collection, field, owner field, storage prefix, new field (None = same field)
@@ -23,9 +23,9 @@ TARGETS = [
 
 
 async def main(apply: bool):
-    if not (server.S3_BUCKET and server.S3_PUBLIC_BASE_URL):
+    if not (cfg.S3_BUCKET and cfg.S3_PUBLIC_BASE_URL):
         sys.exit('Set S3_BUCKET, S3_PUBLIC_BASE_URL, S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY (and S3_ENDPOINT_URL for R2) first.')
-    db = server.db
+    db = core.db
     for coll, field, owner, prefix, new_field in TARGETS:
         q = {field: {"$exists": True, "$nin": [None, ""], "$not": re.compile(r"^https?://")}}
         n = await db[coll].count_documents(q)
@@ -35,7 +35,7 @@ async def main(apply: bool):
         done = failed = 0
         async for doc in db[coll].find(q, {"_id": 1, field: 1, owner: 1}):
             try:
-                url = await server.store_image(doc[field], f"{prefix}/{doc.get(owner, 'unknown')}")
+                url = await core.store_image(doc[field], f"{prefix}/{doc.get(owner, 'unknown')}")
                 update = {"$set": {new_field or field: url}}
                 if new_field:
                     update["$unset"] = {field: ""}

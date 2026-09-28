@@ -1,6 +1,7 @@
 import base64
 import re
-import server
+from farmhand import config as cfg, core
+from farmhand.routers import auth
 
 PNG = base64.b64encode(bytes.fromhex(
     '89504E470D0A1A0A0000000D49484452000000010000000108060000001F15C4890000000D4944415478DA63FCFFFF3F0300050001007A6D3F430000000049454E44AE426082')).decode()
@@ -11,7 +12,7 @@ def test_password_reset_flow(client, make_user, monkeypatch):
 
     async def fake_send(to, subject, text):
         sent['code'] = re.search(r'\b(\d{6})\b', text).group(1)
-    monkeypatch.setattr(server, 'send_email', fake_send)
+    monkeypatch.setattr(auth, 'send_email', fake_send)
     old_h, _ = make_user(email='reset@x.com', password='oldpassword')
 
     r = client.post('/api/auth/password/forgot', json={'email': 'nobody@x.com'})
@@ -34,7 +35,7 @@ def test_reset_code_locks_after_5_wrong_attempts(client, make_user, monkeypatch)
 
     async def fake_send(to, subject, text):
         sent['code'] = re.search(r'\b(\d{6})\b', text).group(1)
-    monkeypatch.setattr(server, 'send_email', fake_send)
+    monkeypatch.setattr(auth, 'send_email', fake_send)
     make_user(email='brute@x.com')
     client.post('/api/auth/password/forgot', json={'email': 'brute@x.com'})
     wrong = [c for c in ('000001', '000002', '000003', '000004', '000005', '000006') if c != sent['code']][:5]
@@ -72,7 +73,7 @@ def test_delete_account_removes_everything(client, farm, make_user):
     assert feed[0]['likes'] == 0
     import asyncio
     for coll in ('farms', 'produce', 'sellers', 'sales'):
-        assert asyncio.get_event_loop().run_until_complete(server.db[coll].count_documents({})) == 0
+        assert asyncio.get_event_loop().run_until_complete(core.db[coll].count_documents({})) == 0
 
 
 def test_report_hides_after_three_and_block_filters_feed(client, make_user):
@@ -93,7 +94,7 @@ def test_report_hides_after_three_and_block_filters_feed(client, make_user):
 
 
 def test_admin_moderation(client, make_user, monkeypatch):
-    monkeypatch.setattr(server, 'ADMIN_EMAILS', {'admin@x.com'})
+    monkeypatch.setattr(cfg, 'ADMIN_EMAILS', {'admin@x.com'})
     admin_h, _ = make_user(email='admin@x.com')
     user_h, _ = make_user()
     reporter_h, _ = make_user()
@@ -139,9 +140,9 @@ def test_images_validated_and_stored(client, make_user, monkeypatch):
     class FakeS3:
         def put_object(self, **kw): uploaded.update(kw)
         def delete_object(self, **kw): uploaded['deleted'] = kw['Key']
-    monkeypatch.setattr(server, 'S3_BUCKET', 'b')
-    monkeypatch.setattr(server, 'S3_PUBLIC_BASE_URL', 'https://img.example.com')
-    monkeypatch.setattr(server, '_s3', FakeS3())
+    monkeypatch.setattr(cfg, 'S3_BUCKET', 'b')
+    monkeypatch.setattr(cfg, 'S3_PUBLIC_BASE_URL', 'https://img.example.com')
+    monkeypatch.setattr(core, '_s3', FakeS3())
     r = client.patch('/api/users/me/settings', json={'picture': PNG}, headers=h).json()
     assert r['picture'].startswith('https://img.example.com/avatars/') and uploaded['ContentType'] == 'image/png'
     client.patch('/api/users/me/settings', json={'picture': ''}, headers=h)
