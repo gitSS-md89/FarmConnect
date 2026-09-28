@@ -66,3 +66,12 @@ def farm(client, make_user):
                                           'quantity': 100, 'unit': 'kg', 'low_stock_threshold': 10}, headers=h).json()
     s = client.post('/api/sellers', json={'name': 'Local Mandi', 'location': 'Pune, India'}, headers=h).json()
     return {'h': h, 'user': user, 'farm': f, 'produce': p, 'seller': s}
+
+
+@pytest.fixture(autouse=True)
+def frozen_rate_limit_clock(monkeypatch):
+    """Fixed-window rate limits reset on window boundaries; pin the clock so tests that
+    count requests can't straddle one (e.g. when run at hh:59:59)."""
+    from farmhand import core as _core
+    import types
+    monkeypatch.setattr(_core, 'time', types.SimpleNamespace(time=lambda: 1_800_000_000 + 450.0))
