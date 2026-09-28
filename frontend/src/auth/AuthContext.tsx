@@ -1,5 +1,6 @@
 import React, { createContext, useContext, useEffect, useState, useCallback } from 'react';
 import { api, getToken, saveToken, clearToken } from '@/src/lib/api';
+import { loadLiveRates } from '@/src/lib/currency';
 
 export type User = {
   user_id: string;
@@ -45,6 +46,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     (async () => {
+      loadLiveRates(() => api('/fx/rates'));
       await refresh();
       setLoading(false);
     })();

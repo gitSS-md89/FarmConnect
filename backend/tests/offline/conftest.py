@@ -10,6 +10,7 @@ os.environ.setdefault('MONGO_URL', 'mongodb://localhost:27017')
 os.environ.setdefault('DB_NAME', 'farmhand_test')
 os.environ.setdefault('JWT_SECRET', 'test-secret-that-is-long-enough-1234567890')
 os.environ.setdefault('TRUSTED_PROXY_HOPS', '1')
+os.environ.setdefault('FX_LIVE_RATES', 'false')
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(__file__))))
 
 import pytest
@@ -21,7 +22,7 @@ import server
 
 @pytest.fixture()
 def db():
-    mock = AsyncMongoMockClient()
+    mock = AsyncMongoMockClient(tz_aware=True)
     server.client = mock
     server.db = mock['farmhand_test']
     yield server.db

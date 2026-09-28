@@ -6,6 +6,7 @@ import {
 import { Ionicons } from '@expo/vector-icons';
 import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import { pickImage } from '@/src/lib/image';
+import { EditRecordModal, EditTarget } from '@/src/ui/EditRecordModal';
 import { useTheme } from '@/src/theme/ThemeContext';
 import { api } from '@/src/lib/api';
 import { fmt, symbol, detectCurrency, POPULAR_CURRENCIES, CURRENCY_SYMBOLS, UNITS, convert } from '@/src/lib/currency';
@@ -28,6 +29,7 @@ export default function FarmDetail() {
   const [loading, setLoading] = useState(true);
   const [modalTab, setModalTab] = useState<Tab | null>(null);
   const [showFarmSettings, setShowFarmSettings] = useState(false);
+  const [editing, setEditing] = useState<EditTarget>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -49,11 +51,12 @@ export default function FarmDetail() {
 
   // Convert everything to farm's currency for the top mini-stats
   const displayCurrency = farm?.currency || 'USD';
-  const totalRevenue = sales.reduce((a, s) => a + convert(s.total || 0, s.currency || 'USD', displayCurrency), 0);
+  const liveSales = sales.filter(s => !s.voided);
+  const totalRevenue = liveSales.reduce((a, s) => a + convert(s.total || 0, s.currency || 'USD', displayCurrency), 0);
   const totalInvest = invests.reduce((a, x) => a + convert(x.amount || 0, x.currency || displayCurrency, displayCurrency), 0);
 
   // Native breakdown for the extra chip row when mixed currencies exist
-  const revenueByCurrency: Record<string, number> = sales.reduce((acc: any, s: any) => {
+  const revenueByCurrency: Record<string, number> = liveSales.reduce((acc: any, s: any) => {
     const c = s.currency || 'USD';
     acc[c] = (acc[c] || 0) + (s.total || 0);
     return acc;
@@ -150,7 +153,8 @@ export default function FarmDetail() {
               produce.map(p => {
                 const isLow = Number(p.low_stock_threshold || 0) > 0 && Number(p.quantity || 0) <= Number(p.low_stock_threshold || 0);
                 return (
-                  <Card key={p.produce_id} testID={`produce-${p.produce_id}`} style={{ marginBottom: 10 }}>
+                  <Pressable key={p.produce_id} onPress={() => setEditing({ kind: 'produce', item: p })}>
+                  <Card testID={`produce-${p.produce_id}`} style={{ marginBottom: 10 }}>
                     <Row
                       title={p.name}
                       subtitle={p.category}
@@ -168,24 +172,29 @@ export default function FarmDetail() {
                       </View>
                     ) : null}
                   </Card>
+                  </Pressable>
                 );
               }))}
             {tab === 'sales' && (sales.length === 0 ? <Empty text="No sales yet" /> :
               sales.map(sale => (
-                <Card key={sale.sale_id} testID={`sale-${sale.sale_id}`} style={{ marginBottom: 10 }}>
+                <Pressable key={sale.sale_id} onPress={() => setEditing({ kind: 'sale', item: sale })}>
+                <Card testID={`sale-${sale.sale_id}`} style={{ marginBottom: 10, opacity: sale.voided ? 0.55 : 1 }}>
                   <Row
                     title={`${sale.produce_name || 'Produce'} → ${sale.seller_name || 'Seller'}`}
-                    subtitle={`${sale.quantity} × ${symbol(sale.currency)}${sale.rate}`}
+                    subtitle={`${sale.quantity} ${sale.produce_unit || ''} × ${symbol(sale.currency)}${sale.rate}${sale.voided ? ' • VOIDED' : ''}`}
                     right={fmt(sale.total, sale.currency)}
                     colors={colors}
                   />
                 </Card>
+                </Pressable>
               )))}
             {tab === 'invest' && (invests.length === 0 ? <Empty text="No investments yet" /> :
               invests.map(i => (
-                <Card key={i.investment_id} testID={`invest-${i.investment_id}`} style={{ marginBottom: 10 }}>
+                <Pressable key={i.investment_id} onPress={() => setEditing({ kind: 'invest', item: i })}>
+                <Card testID={`invest-${i.investment_id}`} style={{ marginBottom: 10 }}>
                   <Row title={i.category} subtitle={i.description || ''} right={fmt(i.amount, i.currency || farm?.currency || 'USD')} colors={colors} />
                 </Card>
+                </Pressable>
               )))}
             {tab === 'sellers' && (sellers.length === 0 ? (
               <Card testID="empty-sellers">
@@ -239,6 +248,8 @@ export default function FarmDetail() {
         sellers={sellers}
         onSaved={load}
       />
+
+      <EditRecordModal target={editing} onClose={() => setEditing(null)} onSaved={load} />
 
       <FarmSettingsModal
         visible={showFarmSettings}

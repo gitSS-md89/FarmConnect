@@ -6,8 +6,9 @@ import { useTheme } from '@/src/theme/ThemeContext';
 import { useAuth } from '@/src/auth/AuthContext';
 import { api } from '@/src/lib/api';
 import { Card, PrimaryButton } from '@/src/ui/components';
+import { exportCsv } from '@/src/lib/exportCsv';
 
-type Panel = null | 'password' | 'blocked' | 'delete';
+type Panel = null | 'password' | 'blocked' | 'delete' | 'export';
 
 /** Settings → Account: change password, blocked users, legal links, delete account. */
 export function AccountSection() {
@@ -114,6 +115,22 @@ export function AccountSection() {
                 </Pressable>
               </View>
             ))}
+        </View>
+      )}
+
+      <Row testID="open-export" icon="download-outline" label="Export my records (CSV)" onPress={() => toggle('export')} />
+      {open === 'export' && (
+        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, paddingBottom: 12 }}>
+          {([['sales', 'Sales'], ['investments', 'Expenses'], ['produce', 'Stock']] as const).map(([k, label]) => (
+            <Pressable key={k} testID={`export-${k}`} disabled={busy} onPress={async () => {
+              setBusy(true); setMsg(null);
+              try { await exportCsv(k); } catch (e: any) { setMsg({ text: e.message, ok: false }); }
+              finally { setBusy(false); }
+            }} style={{ paddingHorizontal: 14, height: 36, borderRadius: 999, borderWidth: 1, borderColor: colors.border, justifyContent: 'center' }}>
+              <Text style={{ color: colors.onSurface, fontWeight: '600' }}>{label}</Text>
+            </Pressable>
+          ))}
+          <Message />
         </View>
       )}
 

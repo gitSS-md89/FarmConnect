@@ -1,7 +1,7 @@
 import React, { useCallback, useRef, useState } from 'react';
 import {
   View, Text, ScrollView, TextInput, Pressable, StyleSheet, KeyboardAvoidingView, Platform,
-  ActivityIndicator, Image, Alert,
+  ActivityIndicator, Image, Alert, Modal,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -28,6 +28,24 @@ export default function Assistant() {
   const [image, setImage] = useState<string | null>(null); // base64 (no prefix)
   const [imagePreview, setImagePreview] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [showHistory, setShowHistory] = useState(false);
+  const [sessions, setSessions] = useState<{ session_id: string; last: string; last_at: string }[]>([]);
+
+  const openHistory = async () => {
+    setShowHistory(true);
+    try { setSessions(await api('/assistant/sessions')); } catch { setSessions([]); }
+  };
+
+  const resume = async (sid: string) => {
+    setShowHistory(false);
+    try {
+      const msgs = await api(`/assistant/history?session_id=${encodeURIComponent(sid)}`);
+      setSessionId(sid);
+      setMessages(msgs.map((m: any) => ({ role: m.role, content: m.has_image && m.role === 'user' ? `📷 ${m.content}` : m.content })));
+    } catch (e: any) { Alert.alert('Could not open chat', e.message); }
+  };
+
+  const newChat = () => { setSessionId(undefined); setMessages([]); setImage(null); setImagePreview(null); };
   const scrollRef = useRef<ScrollView>(null);
 
   const pickFrom = useCallback(async (source: 'camera' | 'library') => {
@@ -71,7 +89,37 @@ export default function Assistant() {
 
   return (
     <View style={{ flex: 1, backgroundColor: colors.surface }}>
-      <ScreenHeader testID="assistant-header" title="AI Assistant" subtitle="Farm Hand AI • Gemini 3 Pro" />
+      <ScreenHeader
+        testID="assistant-header"
+        title="AI Assistant"
+        subtitle="Crop advice & plant disease checks"
+        right={
+          <View style={{ flexDirection: 'row', gap: 8 }}>
+            <Pressable testID="assistant-history" onPress={openHistory} style={{ width: 40, height: 40, borderRadius: 20, alignItems: 'center', justifyContent: 'center', backgroundColor: colors.surfaceTertiary }}>
+              <Ionicons name="time-outline" size={18} color={colors.onSurface} />
+            </Pressable>
+            <Pressable testID="assistant-new" onPress={newChat} style={{ width: 40, height: 40, borderRadius: 20, alignItems: 'center', justifyContent: 'center', backgroundColor: colors.surfaceTertiary }}>
+              <Ionicons name="create-outline" size={18} color={colors.onSurface} />
+            </Pressable>
+          </View>
+        }
+      />
+      <Modal visible={showHistory} transparent animationType="slide" onRequestClose={() => setShowHistory(false)}>
+        <Pressable style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.4)' }} onPress={() => setShowHistory(false)} />
+        <View style={{ backgroundColor: colors.surface, borderTopLeftRadius: 24, borderTopRightRadius: 24, padding: 20, maxHeight: '70%' }}>
+          <Text style={{ color: colors.onSurface, fontSize: 20, fontWeight: '800', marginBottom: 8 }}>Past chats</Text>
+          <ScrollView>
+            {sessions.length === 0 ? <Text style={{ color: colors.muted, paddingVertical: 12 }}>No past chats yet.</Text> :
+              sessions.map(ss => (
+                <Pressable key={ss.session_id} testID={`session-${ss.session_id}`} onPress={() => resume(ss.session_id)}
+                  style={{ paddingVertical: 12, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.border }}>
+                  <Text numberOfLines={2} style={{ color: colors.onSurface }}>{ss.last}</Text>
+                  <Text style={{ color: colors.muted, fontSize: 12, marginTop: 4 }}>{new Date(ss.last_at).toLocaleString()}</Text>
+                </Pressable>
+              ))}
+          </ScrollView>
+        </View>
+      </Modal>
       <KeyboardAvoidingView
         behavior={Platform.OS === 'ios' ? 'padding' : undefined}
         keyboardVerticalOffset={Platform.OS === 'ios' ? insets.top + 60 : 0}
