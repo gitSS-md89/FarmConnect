@@ -8,6 +8,7 @@ import { useAuth } from '@/src/auth/AuthContext';
 import { api } from '@/src/lib/api';
 import { ALL_CURRENCIES, CURRENCY_SYMBOLS } from '@/src/lib/currency';
 import { ScreenHeader, Card } from '@/src/ui/components';
+import { AccountSection } from '@/src/ui/AccountSection';
 
 export default function Settings() {
   const { colors, mode, setMode } = useTheme();
@@ -215,6 +216,8 @@ export default function Settings() {
             Each farm has its own currency, default unit, and logo. Open a farm and tap the settings icon to edit.
           </Text>
         </Card>
+
+        <AccountSection />
 
         <Pressable testID="settings-logout" onPress={doLogout} style={{ marginTop: 24, paddingVertical: 14, borderRadius: 12, alignItems: 'center', backgroundColor: colors.surfaceSecondary, borderColor: colors.border, borderWidth: 1 }}>
           <Text style={{ color: colors.error, fontWeight: '700' }}>Log Out</Text>

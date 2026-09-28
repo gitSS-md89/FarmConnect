@@ -8,6 +8,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useRouter } from 'expo-router';
 import { useTheme } from '@/src/theme/ThemeContext';
 import { useAuth } from '@/src/auth/AuthContext';
+import { GoogleSignInButton, googleSignInAvailable } from '@/src/auth/GoogleSignInButton';
 
 export default function AuthScreen() {
   const { colors, mode, toggle } = useTheme();
@@ -37,14 +38,12 @@ export default function AuthScreen() {
     } finally { setBusy(false); }
   };
 
-  const onGoogle = async () => {
+  const onGoogleToken = async (idToken: string) => {
     setError(null);
     setBusy(true);
     try {
-      await loginWithGoogle();
+      await loginWithGoogle(idToken);
       router.replace('/(tabs)');
-    } catch (e: any) {
-      setError(e?.message || 'Google sign-in failed');
     } finally { setBusy(false); }
   };
 
@@ -135,21 +134,28 @@ export default function AuthScreen() {
             )}
           </Pressable>
 
-          <View style={styles.divider}>
-            <View style={[styles.line, { backgroundColor: colors.border }]} />
-            <Text style={{ color: colors.muted, marginHorizontal: 12 }}>or</Text>
-            <View style={[styles.line, { backgroundColor: colors.border }]} />
-          </View>
+          {tab === 'login' && (
+            <Pressable testID="forgot-password" onPress={() => router.push('/forgot-password')} style={{ alignSelf: 'center', marginTop: 14 }}>
+              <Text style={{ color: colors.brandPrimary, fontWeight: '600' }}>Forgot password?</Text>
+            </Pressable>
+          )}
 
-          <Pressable
-            testID="google-login-button"
-            onPress={onGoogle}
-            disabled={busy}
-            style={[styles.googleBtn, { backgroundColor: colors.surfaceSecondary, borderColor: colors.border }]}
-          >
-            <Ionicons name="logo-google" size={18} color={colors.onSurface} />
-            <Text style={{ color: colors.onSurface, fontWeight: '600', marginLeft: 10 }}>Continue with Google</Text>
-          </Pressable>
+          {googleSignInAvailable && (
+            <>
+              <View style={styles.divider}>
+                <View style={[styles.line, { backgroundColor: colors.border }]} />
+                <Text style={{ color: colors.muted, marginHorizontal: 12 }}>or</Text>
+                <View style={[styles.line, { backgroundColor: colors.border }]} />
+              </View>
+              <GoogleSignInButton colors={colors} disabled={busy} onIdToken={onGoogleToken} onError={setError} />
+            </>
+          )}
+
+          <Text style={{ color: colors.muted, fontSize: 12, textAlign: 'center', marginTop: 24 }}>
+            By continuing you agree to our{' '}
+            <Text style={{ color: colors.brandPrimary }} onPress={() => router.push('/legal/terms')}>Terms</Text> and{' '}
+            <Text style={{ color: colors.brandPrimary }} onPress={() => router.push('/legal/privacy')}>Privacy Policy</Text>.
+          </Text>
         </ScrollView>
       </KeyboardAvoidingView>
     </View>
@@ -181,5 +187,4 @@ const styles = StyleSheet.create({
   primaryBtn: { marginTop: 20, paddingVertical: 15, borderRadius: 12, alignItems: 'center' },
   divider: { flexDirection: 'row', alignItems: 'center', marginVertical: 20 },
   line: { flex: 1, height: 1 },
-  googleBtn: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', paddingVertical: 14, borderRadius: 12, borderWidth: 1 },
 });

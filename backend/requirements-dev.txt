@@ -1,0 +1,4 @@
+-r requirements.txt
+pytest>=8.0.0
+mongomock-motor>=0.0.29
+flake8>=7.0.0

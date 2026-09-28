@@ -1,5 +1,5 @@
 from fastapi import FastAPI, APIRouter, HTTPException, Header, Request
-from fastapi.responses import StreamingResponse
+from fastapi.concurrency import run_in_threadpool
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
@@ -25,7 +25,15 @@ load_dotenv(ROOT_DIR / '.env')
 MONGO_URL = os.environ['MONGO_URL']
 DB_NAME = os.environ['DB_NAME']
 JWT_SECRET = os.environ['JWT_SECRET']  # required — fail closed if missing
-EMERGENT_LLM_KEY = os.environ.get('EMERGENT_LLM_KEY', '')
+EMERGENT_LLM_KEY = os.environ.get('EMERGENT_LLM_KEY', '')  # legacy, optional
+GEMINI_API_KEY = os.environ.get('GEMINI_API_KEY', '')
+GEMINI_MODEL = os.environ.get('GEMINI_MODEL', 'gemini-flash-latest')
+GOOGLE_CLIENT_IDS = {c.strip() for c in os.environ.get('GOOGLE_CLIENT_IDS', '').split(',') if c.strip()}
+EMERGENT_AUTH_ENABLED = os.environ.get('EMERGENT_AUTH_ENABLED', 'false').lower() == 'true'
+MARKETPLACE_ENABLED = os.environ.get('MARKETPLACE_ENABLED', 'false').lower() == 'true'
+ADMIN_EMAILS = {e.strip().lower() for e in os.environ.get('ADMIN_EMAILS', '').split(',') if e.strip()}
+RESEND_API_KEY = os.environ.get('RESEND_API_KEY', '')
+EMAIL_FROM = os.environ.get('EMAIL_FROM', 'Farm Hand <no-reply@example.com>')
 APP_ENV = os.environ.get('APP_ENV', 'development').lower()
 IS_PROD = APP_ENV == 'production'
 TRUSTED_PROXY_HOPS = int(os.environ.get('TRUSTED_PROXY_HOPS', '1'))
@@ -161,6 +169,9 @@ class AuthOut(BaseModel):
     token: str
     user: dict
 
+class GoogleIdTokenIn(BaseModel):
+    id_token: str = Field(..., min_length=10, max_length=4096)
+
 class GoogleSessionIn(BaseModel):
     session_id: str = Field(..., min_length=1, max_length=1024)
 
@@ -223,10 +234,99 @@ class PostIn(BaseModel):
     content: str = Field(..., min_length=1, max_length=MAX_TEXT)
     image_base64: Optional[str] = Field(None, max_length=MAX_B64_IMAGE)
 
+class ForgotPasswordIn(BaseModel):
+    email: EmailStr
+
+class ResetPasswordIn(BaseModel):
+    email: EmailStr
+    code: str = Field(..., min_length=6, max_length=6)
+    new_password: str = Field(..., min_length=8, max_length=128)
+
+class ChangePasswordIn(BaseModel):
+    current_password: str = Field(..., min_length=1, max_length=128)
+    new_password: str = Field(..., min_length=8, max_length=128)
+
+class DeleteAccountIn(BaseModel):
+    password: Optional[str] = Field(None, max_length=128)  # required for email accounts
+    confirm: str = Field(..., max_length=16)               # must be "DELETE"
+
+class ReportIn(BaseModel):
+    reason: str = Field(..., min_length=1, max_length=64)
+    details: Optional[str] = Field(None, max_length=1000)
+
 class ChatIn(BaseModel):
     session_id: Optional[str] = Field(None, max_length=128)
     message: str = Field(..., min_length=1, max_length=MAX_TEXT)
     image_base64: Optional[str] = Field(None, max_length=MAX_B64_IMAGE)
+
+# ==================== Images ====================
+
+def strip_data_url(b64: str) -> str:
+    if b64.startswith('data:'):
+        # data:image/jpeg;base64,XXXX
+        parts = b64.split(',', 1)
+        if len(parts) == 2:
+            return parts[1]
+    return b64
+
+# Images go to S3-compatible object storage (Cloudflare R2, AWS S3, ...) and only the URL
+# is kept in Mongo. Without S3 settings (local dev) we fall back to the old behaviour and
+# keep a data: URL, so nothing breaks.
+
+S3_BUCKET = os.environ.get('S3_BUCKET', '')
+S3_ENDPOINT_URL = os.environ.get('S3_ENDPOINT_URL') or None   # R2: https://<account>.r2.cloudflarestorage.com
+S3_REGION = os.environ.get('S3_REGION', 'auto')
+S3_PUBLIC_BASE_URL = os.environ.get('S3_PUBLIC_BASE_URL', '').rstrip('/')  # e.g. https://images.yourdomain.com
+_s3 = None
+
+_IMAGE_TYPES = [(b'\xff\xd8\xff', 'image/jpeg', 'jpg'), (b'\x89PNG', 'image/png', 'png'), (b'RIFF', 'image/webp', 'webp')]
+
+def is_url(v: Optional[str]) -> bool:
+    return bool(v) and v.startswith(('http://', 'https://'))
+
+def decode_image(b64: str) -> tuple:
+    """Return (bytes, mime, ext) or raise 400 if this is not a JPEG/PNG/WebP image."""
+    try:
+        raw = base64.b64decode(strip_data_url(b64), validate=False)
+    except Exception:
+        raise HTTPException(400, 'Invalid image')
+    for magic, mime, ext in _IMAGE_TYPES:
+        if raw.startswith(magic) and (ext != 'webp' or raw[8:12] == b'WEBP'):
+            return raw, mime, ext
+    raise HTTPException(400, 'Only JPEG, PNG or WebP images are supported')
+
+def _s3_client():
+    global _s3
+    if _s3 is None:
+        import boto3
+        _s3 = boto3.client('s3', endpoint_url=S3_ENDPOINT_URL, region_name=S3_REGION,
+                           aws_access_key_id=os.environ.get('S3_ACCESS_KEY_ID'),
+                           aws_secret_access_key=os.environ.get('S3_SECRET_ACCESS_KEY'))
+    return _s3
+
+async def store_image(b64: str, prefix: str) -> str:
+    """Validate and store an uploaded image; return the URL to save on the record."""
+    if is_url(b64):
+        if S3_PUBLIC_BASE_URL and b64.startswith(S3_PUBLIC_BASE_URL + '/'):
+            return b64  # already one of ours (client echoed it back)
+        raise HTTPException(400, 'Invalid image')
+    raw, mime, ext = decode_image(b64)
+    if not (S3_BUCKET and S3_PUBLIC_BASE_URL):
+        return f"data:{mime};base64,{base64.b64encode(raw).decode()}"
+    key = f"{prefix}/{uuid.uuid4().hex}.{ext}"
+    await run_in_threadpool(lambda: _s3_client().put_object(
+        Bucket=S3_BUCKET, Key=key, Body=raw, ContentType=mime, CacheControl='public, max-age=31536000, immutable'))
+    return f"{S3_PUBLIC_BASE_URL}/{key}"
+
+async def delete_image(url: Optional[str]):
+    """Best-effort removal of an image we stored earlier."""
+    if not (url and S3_BUCKET and S3_PUBLIC_BASE_URL and url.startswith(S3_PUBLIC_BASE_URL + '/')):
+        return
+    key = url[len(S3_PUBLIC_BASE_URL) + 1:]
+    try:
+        await run_in_threadpool(lambda: _s3_client().delete_object(Bucket=S3_BUCKET, Key=key))
+    except Exception:
+        logging.warning('could not delete image %s', key)
 
 # ==================== Currency ====================
 
@@ -362,6 +462,10 @@ async def startup():
     await db.rate_quotas.create_index("created_at", expireAfterSeconds=48 * 3600)
     await db.rate_limits.create_index("key", unique=True)
     await db.rate_limits.create_index("expires_at", expireAfterSeconds=0)
+    await db.password_resets.create_index("email", unique=True)
+    await db.password_resets.create_index("expires_at", expireAfterSeconds=0)
+    await db.reports.create_index([("post_id", 1), ("reporter_id", 1)], unique=True)
+    await db.reports.create_index([("status", 1), ("created_at", -1)])
     # Owner-scoped list queries (previously full collection scans)
     await db.produce.create_index([("owner_id", 1), ("created_at", -1)])
     await db.sellers.create_index([("owner_id", 1), ("created_at", -1)])
@@ -417,8 +521,61 @@ async def login(request: Request, body: LoginIn):
     user_out = {k: v for k, v in user.items() if k != 'password_hash'}
     return {"token": token, "user": user_out}
 
+async def upsert_google_user(email: str, name: str, picture: Optional[str]) -> dict:
+    """Find or create the user for a verified Google email. Keeps a custom avatar."""
+    existing = await db.users.find_one({"email": email}, {"_id": 0})
+    if existing:
+        if existing.get('deleted_at'):
+            raise HTTPException(401, 'This account was deleted')
+        updates = {}
+        if not existing.get('picture') and picture:
+            updates['picture'] = picture
+        if not existing.get('name'):
+            updates['name'] = name
+        if updates:
+            await db.users.update_one({"user_id": existing['user_id']}, {"$set": updates})
+        return await db.users.find_one({"user_id": existing['user_id']}, {"_id": 0, "password_hash": 0})
+    doc = {
+        "user_id": uid('u'), "email": email, "name": name, "picture": picture,
+        "provider": "google", "password_hash": None, "primary_currency": "USD", "token_version": 1,
+        "subscription": {"active": False, "plan": None, "renews_at": None}, "created_at": now_utc(),
+    }
+    await db.users.insert_one(doc)
+    doc.pop('_id', None)
+    doc.pop('password_hash', None)
+    return doc
+
+def verify_google_id_token(token: str) -> dict:
+    """Verify a Google ID token's signature, expiry and audience (sync; run in a thread)."""
+    from google.oauth2 import id_token as g_id_token
+    from google.auth.transport import requests as g_requests
+    info = g_id_token.verify_oauth2_token(token, g_requests.Request())
+    if info.get('aud') not in GOOGLE_CLIENT_IDS:
+        raise ValueError('wrong audience')
+    return info
+
+@api_router.post('/auth/google', response_model=AuthOut)
+async def google_login(request: Request, body: GoogleIdTokenIn):
+    """Sign in with a Google ID token obtained on the device (expo-auth-session)."""
+    await rate_limit(f"google:{client_ip(request)}", max_calls=30, window_seconds=900)
+    if not GOOGLE_CLIENT_IDS:
+        raise HTTPException(503, 'Google sign-in is not configured')
+    try:
+        info = await run_in_threadpool(verify_google_id_token, body.id_token)
+    except Exception:
+        raise HTTPException(401, 'Invalid Google sign-in')
+    email = (info.get('email') or '').lower()
+    if not email or not info.get('email_verified'):
+        raise HTTPException(401, 'Google account email is not verified')
+    user = await upsert_google_user(email, info.get('name') or 'Farmer', info.get('picture'))
+    token = make_jwt(user['user_id'], int(user.get('token_version', 1)))
+    return {"token": token, "user": user}
+
 @api_router.post('/auth/google/session', response_model=AuthOut)
 async def google_session(body: GoogleSessionIn):
+    """Legacy Emergent-managed Google sign-in. Off unless EMERGENT_AUTH_ENABLED=true."""
+    if not EMERGENT_AUTH_ENABLED:
+        raise HTTPException(410, 'Please update the app to sign in with Google')
     async with httpx.AsyncClient(timeout=15) as hc:
         r = await hc.get(
             'https://demobackend.emergentagent.com/auth/v1/env/oauth/session-data',
@@ -481,6 +638,124 @@ async def logout(authorization: Optional[str] = Header(None)):
     await db.user_sessions.delete_one({"session_token": token})
     return {"ok": True}
 
+# ==================== Password reset & account ====================
+
+RESET_CODE_TTL_MIN = 30
+RESET_MAX_ATTEMPTS = 5
+
+def _code_hash(email: str, code: str) -> str:
+    import hmac, hashlib
+    return hmac.new(JWT_SECRET.encode(), f"{email}:{code}".encode(), hashlib.sha256).hexdigest()
+
+async def send_email(to: str, subject: str, text: str):
+    """Send a plain-text email through Resend. Without a key (dev), log it instead."""
+    if not RESEND_API_KEY:
+        if IS_PROD:
+            logging.error('RESEND_API_KEY is not set; could not email %s', to)
+        else:
+            logging.info('EMAIL (dev, not sent) to=%s subject=%s\n%s', to, subject, text)
+        return
+    async with httpx.AsyncClient(timeout=15) as hc:
+        r = await hc.post('https://api.resend.com/emails',
+                          headers={'Authorization': f'Bearer {RESEND_API_KEY}'},
+                          json={'from': EMAIL_FROM, 'to': [to], 'subject': subject, 'text': text})
+    if r.status_code >= 300:
+        logging.error('email send failed: %s %s', r.status_code, r.text[:200])
+
+@api_router.post('/auth/password/forgot')
+async def forgot_password(request: Request, body: ForgotPasswordIn):
+    """Email a 6-digit reset code. Always answers the same way, so it can't reveal who has an account."""
+    email = body.email.lower()
+    await rate_limit(f"forgot-ip:{client_ip(request)}", max_calls=20, window_seconds=3600)
+    await rate_limit(f"forgot:{email}", max_calls=3, window_seconds=3600)
+    user = await db.users.find_one({"email": email}, {"_id": 0, "user_id": 1, "name": 1})
+    if user:
+        import secrets
+        code = f"{secrets.randbelow(1_000_000):06d}"
+        await db.password_resets.replace_one(
+            {"email": email},
+            {"email": email, "code_hash": _code_hash(email, code), "attempts": 0,
+             "expires_at": now_utc() + timedelta(minutes=RESET_CODE_TTL_MIN)},
+            upsert=True,
+        )
+        await send_email(email, 'Your Farm Hand password reset code',
+                         f"Hi {user.get('name') or 'there'},\n\nYour Farm Hand reset code is {code}. "
+                         f"It expires in {RESET_CODE_TTL_MIN} minutes.\n\n"
+                         "If you didn't ask for this, you can ignore this email.")
+    return {"ok": True, "message": "If an account exists for that email, a reset code has been sent."}
+
+@api_router.post('/auth/password/reset', response_model=AuthOut)
+async def reset_password(request: Request, body: ResetPasswordIn):
+    email = body.email.lower()
+    await rate_limit(f"reset-ip:{client_ip(request)}", max_calls=30, window_seconds=900)
+    rec = await db.password_resets.find_one({"email": email})
+    exp = rec.get('expires_at') if rec else None
+    if exp is not None and exp.tzinfo is None:
+        exp = exp.replace(tzinfo=timezone.utc)
+    if not rec or exp < now_utc() or rec.get('attempts', 0) >= RESET_MAX_ATTEMPTS:
+        raise HTTPException(400, 'This code is invalid or expired. Request a new one.')
+    import hmac
+    if not hmac.compare_digest(rec['code_hash'], _code_hash(email, body.code)):
+        await db.password_resets.update_one({"email": email}, {"$inc": {"attempts": 1}})
+        raise HTTPException(400, 'This code is invalid or expired. Request a new one.')
+    await db.password_resets.delete_one({"email": email})
+    # New password, and sign out every existing session.
+    user = await db.users.find_one_and_update(
+        {"email": email},
+        {"$set": {"password_hash": hash_password(body.new_password)}, "$inc": {"token_version": 1}},
+        return_document=True, projection={"_id": 0},
+    )
+    if not user:
+        raise HTTPException(400, 'This code is invalid or expired. Request a new one.')
+    await db.user_sessions.delete_many({"user_id": user['user_id']})
+    user.pop('password_hash', None)
+    return {"token": make_jwt(user['user_id'], int(user.get('token_version', 1))), "user": user}
+
+@api_router.post('/auth/password/change', response_model=AuthOut)
+async def change_password(body: ChangePasswordIn, authorization: Optional[str] = Header(None)):
+    user = await get_current_user(authorization)
+    await rate_limit(f"pwchange:{user['user_id']}", max_calls=8, window_seconds=900)
+    full = await db.users.find_one({"user_id": user['user_id']}, {"_id": 0, "password_hash": 1})
+    if not full.get('password_hash') or not verify_password(body.current_password, full['password_hash']):
+        raise HTTPException(400, 'Current password is incorrect')
+    fresh = await db.users.find_one_and_update(
+        {"user_id": user['user_id']},
+        {"$set": {"password_hash": hash_password(body.new_password)}, "$inc": {"token_version": 1}},
+        return_document=True, projection={"_id": 0, "password_hash": 0},
+    )
+    return {"token": make_jwt(fresh['user_id'], int(fresh.get('token_version', 1))), "user": fresh}
+
+@api_router.delete('/users/me')
+async def delete_account(body: DeleteAccountIn, authorization: Optional[str] = Header(None)):
+    """Permanently delete the account and everything it owns (App Store / Play requirement)."""
+    user = await get_current_user(authorization)
+    if body.confirm != 'DELETE':
+        raise HTTPException(400, 'Type DELETE to confirm')
+    full = await db.users.find_one({"user_id": user['user_id']}, {"_id": 0})
+    if full.get('password_hash'):
+        await rate_limit(f"delete:{user['user_id']}", max_calls=5, window_seconds=900)
+        if not body.password or not verify_password(body.password, full['password_hash']):
+            raise HTTPException(400, 'Password is incorrect')
+    owner = user['user_id']
+    images = [full.get('picture'), full.get('background_image')]
+    images += [f.get('logo') for f in await db.farms.find({"owner_id": owner}, {"_id": 0, "logo": 1}).to_list(1000)]
+    images += [p.get('image_url') for p in await db.posts.find({"user_id": owner}, {"_id": 0, "image_url": 1}).to_list(10000)]
+    my_posts = [p['post_id'] for p in await db.posts.find({"user_id": owner}, {"_id": 0, "post_id": 1}).to_list(10000)]
+    for coll in ('farms', 'produce', 'sellers', 'sales', 'investments'):
+        await db[coll].delete_many({"owner_id": owner})
+    await db.chat_messages.delete_many({"user_id": owner})
+    await db.posts.delete_many({"user_id": owner})
+    await db.reports.delete_many({"$or": [{"reporter_id": owner}, {"post_id": {"$in": my_posts}}]})
+    await db.posts.update_many({"liked_by": owner}, {"$pull": {"liked_by": owner}, "$inc": {"likes": -1}})
+    await db.users.update_many({"blocked_users": owner}, {"$pull": {"blocked_users": owner}})
+    await db.user_sessions.delete_many({"user_id": owner})
+    await db.password_resets.delete_many({"email": full.get('email')})
+    await db.rate_quotas.delete_many({"key": {"$regex": f"^{re.escape(owner)}:"}})
+    await db.users.delete_one({"user_id": owner})
+    for url in images:
+        await delete_image(url)
+    return {"ok": True}
+
 @api_router.patch('/users/me/settings')
 async def update_user_settings(body: UserSettingsIn, authorization: Optional[str] = Header(None)):
     user = await get_current_user(authorization)
@@ -489,14 +764,21 @@ async def update_user_settings(body: UserSettingsIn, authorization: Optional[str
         if body.primary_currency not in CURRENCY_SYMBOLS:
             raise HTTPException(400, 'Unsupported currency')
         updates['primary_currency'] = body.primary_currency
+    old_images = []
     if body.picture is not None:
         # Empty string clears the avatar
-        updates['picture'] = body.picture if body.picture else None
+        updates['picture'] = await store_image(body.picture, f"avatars/{user['user_id']}") if body.picture else None
+        old_images.append(user.get('picture'))
     if body.background_image is not None:
-        updates['background_image'] = body.background_image if body.background_image else None
+        updates['background_image'] = (await store_image(body.background_image, f"backgrounds/{user['user_id']}")
+                                       if body.background_image else None)
+        old_images.append(user.get('background_image'))
     if not updates:
         raise HTTPException(400, 'No changes provided')
     await db.users.update_one({"user_id": user['user_id']}, {"$set": updates})
+    for old in old_images:
+        if old not in updates.values():
+            await delete_image(old)
     fresh = await db.users.find_one({"user_id": user['user_id']}, {"_id": 0, "password_hash": 0})
     return fresh
 
@@ -526,17 +808,26 @@ async def create_farm(body: FarmIn, authorization: Optional[str] = Header(None))
 @api_router.patch('/farms/{farm_id}')
 async def update_farm(farm_id: str, body: FarmUpdateIn, authorization: Optional[str] = Header(None)):
     user = await get_current_user(authorization)
-    updates: dict = {k: v for k, v in body.dict(exclude_unset=True).items() if v is not None}
+    updates: dict = {k: v for k, v in body.model_dump(exclude_unset=True).items() if v is not None}
     if 'currency' in updates and updates['currency'] not in CURRENCY_SYMBOLS:
         raise HTTPException(400, 'Unsupported currency')
     if not updates:
         raise HTTPException(400, 'No changes provided')
+    old_logo = None
+    if 'logo' in updates:
+        existing = await db.farms.find_one({"farm_id": farm_id, "owner_id": user['user_id']}, {"_id": 0, "logo": 1})
+        if not existing:
+            raise HTTPException(404, 'Farm not found')
+        old_logo = existing.get('logo')
+        updates['logo'] = await store_image(updates['logo'], f"logos/{user['user_id']}")
     r = await db.farms.update_one(
         {"farm_id": farm_id, "owner_id": user['user_id']},
         {"$set": updates},
     )
     if r.matched_count == 0:
         raise HTTPException(404, 'Farm not found')
+    if old_logo and old_logo != updates.get('logo'):
+        await delete_image(old_logo)
     return await db.farms.find_one({"farm_id": farm_id}, {"_id": 0})
 
 @api_router.get('/farms')
@@ -548,9 +839,11 @@ async def list_farms(authorization: Optional[str] = Header(None)):
 @api_router.delete('/farms/{farm_id}')
 async def delete_farm(farm_id: str, authorization: Optional[str] = Header(None)):
     user = await get_current_user(authorization)
+    farm = await db.farms.find_one({"farm_id": farm_id, "owner_id": user['user_id']}, {"_id": 0, "logo": 1})
     r = await db.farms.delete_one({"farm_id": farm_id, "owner_id": user['user_id']})
     if r.deleted_count == 0:
         raise HTTPException(404, 'Farm not found')
+    await delete_image((farm or {}).get('logo'))
     await db.produce.delete_many({"farm_id": farm_id})
     await db.sales.delete_many({"farm_id": farm_id})
     await db.investments.delete_many({"farm_id": farm_id})
@@ -835,95 +1128,117 @@ SYSTEM_PROMPT = (
     "profitability and give clear next steps. Use short paragraphs and bullet lists."
 )
 
-def strip_data_url(b64: str) -> str:
-    if b64.startswith('data:'):
-        # data:image/jpeg;base64,XXXX
-        parts = b64.split(',', 1)
-        if len(parts) == 2:
-            return parts[1]
-    return b64
+
+def image_mime(b64: str) -> str:
+    if b64.startswith('data:') and ';' in b64:
+        return b64[5:b64.index(';')]
+    head = base64.b64decode(strip_data_url(b64)[:16] + '==', validate=False)[:4]
+    if head.startswith(b'\x89PNG'):
+        return 'image/png'
+    if head.startswith(b'RIFF'):
+        return 'image/webp'
+    return 'image/jpeg'
+
+CHAT_HISTORY_TURNS = 20  # messages of earlier conversation sent back to the model
+
+async def llm_reply(system: str, history: List[dict], text: str, image_b64: Optional[str]) -> str:
+    """Send the conversation to Gemini and return the reply text.
+    history: earlier messages [{role: 'user'|'assistant', content: str}], oldest first."""
+    if GEMINI_API_KEY:
+        from google import genai
+        from google.genai import types
+        global _genai_client
+        if _genai_client is None:
+            _genai_client = genai.Client(api_key=GEMINI_API_KEY)
+        contents = [
+            types.Content(role='model' if m['role'] == 'assistant' else 'user',
+                          parts=[types.Part.from_text(text=m['content'])])
+            for m in history
+        ]
+        parts = [types.Part.from_text(text=text)]
+        if image_b64:
+            parts.insert(0, types.Part.from_bytes(data=base64.b64decode(strip_data_url(image_b64)),
+                                                  mime_type=image_mime(image_b64)))
+        contents.append(types.Content(role='user', parts=parts))
+        resp = await _genai_client.aio.models.generate_content(
+            model=GEMINI_MODEL, contents=contents,
+            config=types.GenerateContentConfig(system_instruction=system, max_output_tokens=2048),
+        )
+        return (resp.text or '').strip()
+    if EMERGENT_LLM_KEY:
+        # Legacy path: Emergent's LlmChat keeps history only in-process, so we replay it ourselves.
+        from emergentintegrations.llm.chat import LlmChat, UserMessage, ImageContent
+        chat = LlmChat(api_key=EMERGENT_LLM_KEY, session_id=uid('chat'), system_message=system
+                       ).with_model("gemini", GEMINI_MODEL)
+        transcript = "\n".join(f"{'Farmer' if m['role'] == 'user' else 'You'}: {m['content']}" for m in history)
+        full = (f"Earlier in this conversation:\n{transcript}\n\n" if transcript else '') + text
+        files = [ImageContent(image_base64=strip_data_url(image_b64))] if image_b64 else None
+        msg = UserMessage(text=full, file_contents=files) if files else UserMessage(text=full)
+        return str(await chat.send_message(msg))
+    raise RuntimeError('No LLM key configured')
+
+_genai_client = None
+
+async def farm_context(user: dict) -> str:
+    owner = user['user_id']
+    farms = await db.farms.find({"owner_id": owner}, {"_id": 0}).to_list(20)
+    produce = await db.produce.find({"owner_id": owner}, {"_id": 0}).to_list(50)
+    recent_sales = await db.sales.find({"owner_id": owner, "voided": {"$ne": True}}, {"_id": 0}).sort("sold_at", -1).to_list(10)
+    recent_invest = await db.investments.find({"owner_id": owner}, {"_id": 0}).sort("invested_at", -1).to_list(10)
+    target = user.get('primary_currency', 'USD')
+    sym = CURRENCY_SYMBOLS.get(target, target + ' ')
+    rev = sum(convert_amount(s.get('total', 0), s.get('currency', 'USD'), target) for s in recent_sales)
+    inv = sum(convert_amount(i.get('amount', 0), i.get('currency', 'USD'), target) for i in recent_invest)
+    stock = ", ".join(f"{p.get('name','?')} {p.get('quantity',0):g} {p.get('unit','')}".strip() for p in produce[:20])
+    return (
+        f"[Farmer: {user.get('name','')}]"
+        f"\nFarms ({len(farms)}): " + ", ".join(f"{f.get('name','?')} ({f.get('location') or 'location unknown'})" for f in farms) +
+        f"\nProduce in stock ({len(produce)}): {stock or 'none'}" +
+        f"\nRecent sales revenue (last 10 sales): {sym}{rev:.2f}" +
+        f"\nRecent investments (last 10): {sym}{inv:.2f}"
+    )
 
 @api_router.post('/assistant/chat')
 async def assistant_chat(body: ChatIn, authorization: Optional[str] = Header(None)):
     user = await get_current_user(authorization)
-    if not EMERGENT_LLM_KEY:
-        raise HTTPException(500, 'AI key not configured')
+    if not (GEMINI_API_KEY or EMERGENT_LLM_KEY):
+        raise HTTPException(503, 'The AI assistant is not configured yet.')
 
     # Rate limit: 10 messages / minute, 100 / day
     await rate_limit(f"chat:{user['user_id']}", max_calls=10, window_seconds=60)
     await daily_quota(user['user_id'], 'assistant_chat', 100)
 
     session_id = body.session_id or uid('chat')
-    # Save user message
-    await db.chat_messages.insert_one({
-        "session_id": session_id,
-        "user_id": user['user_id'],
-        "role": "user",
-        "content": body.message,
-        "has_image": bool(body.image_base64),
-        "created_at": now_utc(),
-    })
+    earlier = await db.chat_messages.find(
+        {"session_id": session_id, "user_id": user['user_id']}, {"_id": 0, "role": 1, "content": 1}
+    ).sort("created_at", -1).to_list(CHAT_HISTORY_TURNS)
+    earlier.reverse()
 
     try:
-        from emergentintegrations.llm.chat import LlmChat, UserMessage, ImageContent
-        chat = LlmChat(
-            api_key=EMERGENT_LLM_KEY,
-            session_id=session_id,
-            system_message=SYSTEM_PROMPT,
-        ).with_model("gemini", "gemini-3.1-pro-preview")
-
-        # Prepare context: fetch quick farm summary
-        farms = await db.farms.find({"owner_id": user['user_id']}, {"_id": 0}).to_list(20)
-        produce = await db.produce.find({"owner_id": user['user_id']}, {"_id": 0}).to_list(50)
-        recent_sales = await db.sales.find({"owner_id": user['user_id']}, {"_id": 0}).sort("sold_at", -1).to_list(10)
-        recent_invest = await db.investments.find({"owner_id": user['user_id']}, {"_id": 0}).sort("invested_at", -1).to_list(10)
-
-        target = user.get('primary_currency', 'USD')
-        sym = CURRENCY_SYMBOLS.get(target, target + ' ')
-        rev = sum(convert_amount(s.get('total', 0), s.get('currency', 'USD'), target) for s in recent_sales)
-        inv = sum(convert_amount(i.get('amount', 0), i.get('currency', 'USD'), target) for i in recent_invest)
-        context = (
-            f"[Farmer: {user.get('name','')}]"
-            f"\nFarms ({len(farms)}): " + ", ".join(f.get('name','?') for f in farms) +
-            f"\nProduce items: {len(produce)}. Categories: " +
-            ", ".join(sorted({p.get('category','?') for p in produce})) +
-            f"\nRecent sales revenue (last 10): {sym}{rev:.2f}" +
-            f"\nRecent investments (last 10): {sym}{inv:.2f}"
-        )
-        full_message = context + "\n\nQ: " + body.message
-
-        file_contents = None
-        if body.image_base64:
-            b64 = strip_data_url(body.image_base64)
-            file_contents = [ImageContent(image_base64=b64)]
-
-        msg = UserMessage(text=full_message, file_contents=file_contents) if file_contents else UserMessage(text=full_message)
-
-        # Single retry for transient LLM errors
+        system = SYSTEM_PROMPT + "\n\nCurrent farm data for this farmer:\n" + await farm_context(user)
         reply_text = None
-        last_err = None
-        for _attempt in range(2):
+        last_err: Optional[Exception] = None
+        for _attempt in range(2):  # single retry for transient LLM errors
             try:
-                reply = await chat.send_message(msg)
-                reply_text = str(reply)
-                break
+                reply_text = await llm_reply(system, earlier, body.message, body.image_base64)
+                if reply_text:
+                    break
             except Exception as inner:
                 last_err = inner
-        if reply_text is None:
-            raise last_err if last_err else RuntimeError('LLM failed')
-    except Exception as e:
+        if not reply_text:
+            raise last_err or RuntimeError('Empty LLM reply')
+    except Exception:
         logging.exception('assistant error')
-        raise HTTPException(500, 'The AI assistant is unavailable right now. Please try again.')
+        raise HTTPException(502, 'The AI assistant is unavailable right now. Please try again.')
 
-    await db.chat_messages.insert_one({
-        "session_id": session_id,
-        "user_id": user['user_id'],
-        "role": "assistant",
-        "content": reply_text,
-        "has_image": False,
-        "created_at": now_utc(),
-    })
-
+    # Save both turns only after success, so a failed call leaves no dangling message.
+    t = now_utc()
+    await db.chat_messages.insert_many([
+        {"session_id": session_id, "user_id": user['user_id'], "role": "user", "content": body.message,
+         "has_image": bool(body.image_base64), "created_at": t},
+        {"session_id": session_id, "user_id": user['user_id'], "role": "assistant", "content": reply_text,
+         "has_image": False, "created_at": t + timedelta(milliseconds=1)},
+    ])
     return {"session_id": session_id, "reply": reply_text}
 
 @api_router.get('/assistant/history')
@@ -955,29 +1270,52 @@ async def assistant_sessions(authorization: Optional[str] = Header(None)):
 
 # ==================== Community ====================
 
+REPORTS_TO_AUTO_HIDE = 3  # distinct reporters before a post is hidden pending review
+
+def is_admin(user: dict) -> bool:
+    return (user.get('email') or '').lower() in ADMIN_EMAILS
+
 @api_router.post('/community/posts')
 async def create_post(body: PostIn, authorization: Optional[str] = Header(None)):
     user = await get_current_user(authorization)
+    await rate_limit(f"post:{user['user_id']}", max_calls=10, window_seconds=3600)
+    image_url = await store_image(body.image_base64, f"posts/{user['user_id']}") if body.image_base64 else None
     doc = {
         "post_id": uid('po'),
         "user_id": user['user_id'],
         "user_name": user.get('name', 'Farmer'),
-        "user_picture": user.get('picture'),
+        "user_picture": user.get('picture') if is_url(user.get('picture')) else None,
         "content": body.content,
-        "image_base64": body.image_base64,
+        "image_url": image_url,
         "likes": 0,
+        "liked_by": [],
+        "hidden": False,
         "created_at": now_utc(),
     }
     await db.posts.insert_one(doc)
     doc.pop('_id', None)
+    doc.pop('liked_by', None)
+    doc['liked_by_me'] = False
     return doc
 
 @api_router.get('/community/posts')
-async def list_posts(authorization: Optional[str] = Header(None)):
+async def list_posts(before: Optional[str] = None, limit: int = 20, authorization: Optional[str] = Header(None)):
+    """Newest first. Pass `before` (created_at of the last post) for the next page."""
     user = await get_current_user(authorization)
-    posts = await db.posts.find({}, {"_id": 0}).sort("created_at", -1).to_list(100)
+    limit = max(1, min(limit, 50))
+    blocked = user.get('blocked_users') or []
+    q: dict = {"hidden": {"$ne": True}}
+    if blocked:
+        q["user_id"] = {"$nin": blocked}
+    if before:
+        try:
+            q["created_at"] = {"$lt": datetime.fromisoformat(before.replace('Z', '+00:00'))}
+        except ValueError:
+            raise HTTPException(400, 'Invalid cursor')
+    posts = await db.posts.find(q, {"_id": 0, "image_base64": 0}).sort("created_at", -1).limit(limit).to_list(limit)
     for p in posts:
         p['liked_by_me'] = user['user_id'] in (p.pop('liked_by', None) or [])
+        p['is_mine'] = p.get('user_id') == user['user_id']
     return posts
 
 @api_router.post('/community/posts/{post_id}/like')
@@ -993,7 +1331,93 @@ async def like_post(post_id: str, authorization: Optional[str] = Header(None)):
         return {"ok": True, "already_liked": True}
     return {"ok": True, "already_liked": False}
 
-# ==================== Marketplace (Mock) ====================
+@api_router.delete('/community/posts/{post_id}')
+async def delete_post(post_id: str, authorization: Optional[str] = Header(None)):
+    user = await get_current_user(authorization)
+    q = {"post_id": post_id} if is_admin(user) else {"post_id": post_id, "user_id": user['user_id']}
+    post = await db.posts.find_one(q, {"_id": 0, "image_url": 1})
+    if not post:
+        raise HTTPException(404, 'Post not found')
+    await db.posts.delete_one(q)
+    await delete_image(post.get('image_url'))
+    await db.reports.delete_many({"post_id": post_id})
+    return {"ok": True}
+
+@api_router.post('/community/posts/{post_id}/report')
+async def report_post(post_id: str, body: ReportIn, authorization: Optional[str] = Header(None)):
+    """Report objectionable content. Posts reported by several people are hidden until reviewed."""
+    user = await get_current_user(authorization)
+    await rate_limit(f"report:{user['user_id']}", max_calls=20, window_seconds=3600)
+    post = await db.posts.find_one({"post_id": post_id}, {"_id": 0, "user_id": 1})
+    if not post:
+        raise HTTPException(404, 'Post not found')
+    if post['user_id'] == user['user_id']:
+        raise HTTPException(400, 'You cannot report your own post')
+    await db.reports.update_one(
+        {"post_id": post_id, "reporter_id": user['user_id']},
+        {"$setOnInsert": {"report_id": uid('rp'), "post_id": post_id, "reporter_id": user['user_id'],
+                          "author_id": post['user_id'], "reason": body.reason, "details": body.details,
+                          "status": "open", "created_at": now_utc()}},
+        upsert=True,
+    )
+    n = await db.reports.count_documents({"post_id": post_id, "status": "open"})
+    if n >= REPORTS_TO_AUTO_HIDE:
+        await db.posts.update_one({"post_id": post_id}, {"$set": {"hidden": True, "hidden_reason": "reports"}})
+    return {"ok": True}
+
+@api_router.post('/community/users/{user_id}/block')
+async def block_user(user_id: str, authorization: Optional[str] = Header(None)):
+    user = await get_current_user(authorization)
+    if user_id == user['user_id']:
+        raise HTTPException(400, 'You cannot block yourself')
+    await db.users.update_one({"user_id": user['user_id']}, {"$addToSet": {"blocked_users": user_id}})
+    return {"ok": True}
+
+@api_router.delete('/community/users/{user_id}/block')
+async def unblock_user(user_id: str, authorization: Optional[str] = Header(None)):
+    user = await get_current_user(authorization)
+    await db.users.update_one({"user_id": user['user_id']}, {"$pull": {"blocked_users": user_id}})
+    return {"ok": True}
+
+@api_router.get('/community/blocked')
+async def list_blocked(authorization: Optional[str] = Header(None)):
+    user = await get_current_user(authorization)
+    ids = user.get('blocked_users') or []
+    users = await db.users.find({"user_id": {"$in": ids}}, {"_id": 0, "user_id": 1, "name": 1}).to_list(500)
+    return users
+
+# ---- Moderation (admins listed in ADMIN_EMAILS) ----
+
+async def require_admin(authorization: Optional[str]) -> dict:
+    user = await get_current_user(authorization)
+    if not is_admin(user):
+        raise HTTPException(404, 'Not found')
+    return user
+
+@api_router.get('/admin/reports')
+async def admin_reports(status: Literal['open', 'resolved'] = 'open', authorization: Optional[str] = Header(None)):
+    await require_admin(authorization)
+    reports = await db.reports.find({"status": status}, {"_id": 0}).sort("created_at", -1).to_list(200)
+    post_ids = list({r['post_id'] for r in reports})
+    posts = {p['post_id']: p for p in await db.posts.find(
+        {"post_id": {"$in": post_ids}}, {"_id": 0, "liked_by": 0, "image_base64": 0}).to_list(len(post_ids) or 1)}
+    for r in reports:
+        r['post'] = posts.get(r['post_id'])
+    return reports
+
+@api_router.post('/admin/posts/{post_id}/{action}')
+async def admin_post_action(post_id: str, action: Literal['hide', 'restore'], authorization: Optional[str] = Header(None)):
+    await require_admin(authorization)
+    r = await db.posts.update_one({"post_id": post_id}, {"$set": {"hidden": action == 'hide', "hidden_reason": "admin" if action == 'hide' else None}})
+    if r.matched_count == 0:
+        raise HTTPException(404, 'Post not found')
+    await db.reports.update_many({"post_id": post_id, "status": "open"},
+                                 {"$set": {"status": "resolved", "resolution": action, "resolved_at": now_utc()}})
+    return {"ok": True}
+
+# ==================== Marketplace ====================
+# Listings and payments are not real yet. Until MARKETPLACE_ENABLED=true the app shows
+# "Coming soon" and subscribing is refused, so nobody can get premium for free.
 
 MARKET_LISTINGS = [
     {"id": "m1", "name": "AgriBazaar", "category": "Wholesale", "reach": "Nation-wide", "commission": "3%", "image": "https://images.pexels.com/photos/5425794/pexels-photo-5425794.jpeg"},
@@ -1006,11 +1430,15 @@ MARKET_LISTINGS = [
 async def market_listings(authorization: Optional[str] = Header(None)):
     user = await get_current_user(authorization)
     sub = user.get('subscription', {}) or {}
-    return {"listings": MARKET_LISTINGS, "subscription": sub}
+    if not MARKETPLACE_ENABLED:
+        return {"listings": [], "subscription": sub, "coming_soon": True}
+    return {"listings": MARKET_LISTINGS, "subscription": sub, "coming_soon": False}
 
 @api_router.post('/market/subscribe')
 async def subscribe(authorization: Optional[str] = Header(None)):
     user = await get_current_user(authorization)
+    if not MARKETPLACE_ENABLED:
+        raise HTTPException(403, 'The marketplace is coming soon.')
     await db.users.update_one(
         {"user_id": user['user_id']},
         {"$set": {"subscription": {"active": True, "plan": "premium", "renews_at": (now_utc() + timedelta(days=30)).isoformat()}}}
