@@ -1,11 +1,13 @@
 import React, { useCallback, useState } from 'react';
-import { View, Text, ScrollView, Pressable, Image, StyleSheet, TextInput, ActivityIndicator, Alert } from 'react-native';
+import { View, Text, ScrollView, Pressable, Image, StyleSheet, TextInput, ActivityIndicator, Alert, Platform } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useFocusEffect } from 'expo-router';
 import { useTheme } from '@/src/theme/ThemeContext';
 import { useAuth } from '@/src/auth/AuthContext';
 import { api } from '@/src/lib/api';
 import { ScreenHeader, Card, PrimaryButton } from '@/src/ui/components';
+
+const PAGE = 20;
 
 export default function Market() {
   const { colors } = useTheme();
@@ -16,13 +18,18 @@ export default function Market() {
   const [loading, setLoading] = useState(true);
   const [newPost, setNewPost] = useState('');
   const [posting, setPosting] = useState(false);
+  const [comingSoon, setComingSoon] = useState(true);
+  const [hasMore, setHasMore] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const [m, p] = await Promise.all([api('/market/listings'), api('/community/posts')]);
+      const [m, p] = await Promise.all([api('/market/listings'), api(`/community/posts?limit=${PAGE}`)]);
       setListings(m.listings || []);
+      setComingSoon(m.coming_soon !== false);
       setPosts(p || []);
+      setHasMore((p || []).length === PAGE);
     } catch (e) { console.warn(e); }
     finally { setLoading(false); }
   }, []);
@@ -46,13 +53,59 @@ export default function Market() {
       await api('/community/posts', { method: 'POST', body: JSON.stringify({ content: newPost.trim() }) });
       setNewPost('');
       await load();
-    } catch (e) { console.warn(e); }
-    finally { setPosting(false); }
+    } catch (e: any) {
+      Alert.alert('Could not post', e.message);
+    } finally { setPosting(false); }
   };
 
   const like = async (id: string) => {
-    try { await api(`/community/posts/${id}/like`, { method: 'POST' }); await load(); } catch {}
+    try {
+      const r = await api(`/community/posts/${id}/like`, { method: 'POST' });
+      if (!r.already_liked) setPosts(ps => ps.map(p => p.post_id === id ? { ...p, likes: (p.likes || 0) + 1, liked_by_me: true } : p));
+    } catch {}
   };
+
+  const loadMore = async () => {
+    if (!posts.length) return;
+    setLoadingMore(true);
+    try {
+      const before = encodeURIComponent(posts[posts.length - 1].created_at);
+      const more = await api(`/community/posts?limit=${PAGE}&before=${before}`);
+      setPosts(ps => [...ps, ...more]);
+      setHasMore(more.length === PAGE);
+    } catch (e) { console.warn(e); }
+    finally { setLoadingMore(false); }
+  };
+
+  const ask = (title: string, message: string, action: string, onYes: () => void) => {
+    if (Platform.OS === 'web') {
+      if (typeof window !== 'undefined' && window.confirm(`${title}\n\n${message}`)) onYes();
+      return;
+    }
+    Alert.alert(title, message, [{ text: 'Cancel', style: 'cancel' }, { text: action, style: 'destructive', onPress: onYes }]);
+  };
+
+  const report = (p: any) => ask('Report this post?', 'Our team will review it. Posts reported by several people are hidden automatically.', 'Report', async () => {
+    try {
+      await api(`/community/posts/${p.post_id}/report`, { method: 'POST', body: JSON.stringify({ reason: 'objectionable' }) });
+      setPosts(ps => ps.filter(x => x.post_id !== p.post_id));
+    } catch (e: any) { Alert.alert('Error', e.message); }
+  });
+
+  const block = (p: any) => ask(`Block ${p.user_name || 'this user'}?`, "You won't see their posts any more. You can unblock them in Settings.", 'Block', async () => {
+    try {
+      await api(`/community/users/${p.user_id}/block`, { method: 'POST' });
+      setPosts(ps => ps.filter(x => x.user_id !== p.user_id));
+      await refresh();
+    } catch (e: any) { Alert.alert('Error', e.message); }
+  });
+
+  const remove = (p: any) => ask('Delete your post?', 'This cannot be undone.', 'Delete', async () => {
+    try {
+      await api(`/community/posts/${p.post_id}`, { method: 'DELETE' });
+      setPosts(ps => ps.filter(x => x.post_id !== p.post_id));
+    } catch (e: any) { Alert.alert('Error', e.message); }
+  });
 
   return (
     <View style={{ flex: 1, backgroundColor: colors.surface }}>
@@ -79,6 +132,18 @@ export default function Market() {
       <ScrollView contentContainerStyle={{ padding: 20, paddingBottom: 40 }}>
         {tab === 'market' ? (
           <>
+            {comingSoon ? (
+              <Card testID="marketplace-coming-soon" style={{ marginBottom: 16 }}>
+                <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+                  <Ionicons name="storefront-outline" size={22} color={colors.brand} />
+                  <Text style={{ color: colors.onSurface, fontWeight: '700', marginLeft: 10, fontSize: 16 }}>Marketplace coming soon</Text>
+                </View>
+                <Text style={{ color: colors.muted, marginTop: 8, lineHeight: 20 }}>
+                  Soon you{"'"}ll be able to list your produce with wholesale buyers, co-ops and direct-to-consumer channels from here.
+                  Meanwhile, share and learn from other farmers in the Community tab.
+                </Text>
+              </Card>
+            ) : (
             <Card testID="subscription-card" style={{ marginBottom: 16, backgroundColor: active ? colors.brandTertiary : colors.surfaceSecondary }}>
               <View style={{ flexDirection: 'row', alignItems: 'center' }}>
                 <Ionicons name={active ? 'checkmark-circle' : 'lock-closed'} size={22} color={active ? colors.brand : colors.warning} />
@@ -88,17 +153,18 @@ export default function Market() {
               </View>
               <Text style={{ color: colors.muted, marginTop: 8 }}>
                 {active
-                  ? 'You have access to all marketplace channels. Renews in 30 days.'
-                  : 'Subscribe to list your produce across 4+ marketplaces and reach thousands of buyers.'}
+                  ? 'You have access to all marketplace channels.'
+                  : 'Subscribe to list your produce across marketplaces and reach more buyers.'}
               </Text>
               <View style={{ marginTop: 14 }}>
                 <PrimaryButton
                   testID="subscribe-button"
-                  label={active ? 'Cancel Subscription' : 'Subscribe – $9/mo (mock)'}
+                  label={active ? 'Cancel Subscription' : 'Subscribe'}
                   onPress={toggleSub}
                 />
               </View>
             </Card>
+            )}
 
             {loading ? <ActivityIndicator color={colors.brand} /> : (
               <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 12 }}>
@@ -165,13 +231,37 @@ export default function Market() {
                     </View>
                   </View>
                   <Text style={{ color: colors.onSurface, marginTop: 10, lineHeight: 20 }}>{p.content}</Text>
-                  <Pressable testID={`like-${p.post_id}`} onPress={() => like(p.post_id)} style={{ flexDirection: 'row', alignItems: 'center', marginTop: 10 }}>
-                    <Ionicons name="heart" size={16} color={colors.brand} />
-                    <Text style={{ color: colors.muted, marginLeft: 6 }}>{p.likes || 0}</Text>
-                  </Pressable>
+                  {p.image_url ? <Image source={{ uri: p.image_url }} style={{ width: '100%', height: 180, borderRadius: 12, marginTop: 10 }} resizeMode="cover" /> : null}
+                  <View style={{ flexDirection: 'row', alignItems: 'center', marginTop: 10 }}>
+                    <Pressable testID={`like-${p.post_id}`} onPress={() => like(p.post_id)} style={{ flexDirection: 'row', alignItems: 'center', flex: 1 }}>
+                      <Ionicons name={p.liked_by_me ? 'heart' : 'heart-outline'} size={16} color={colors.brand} />
+                      <Text style={{ color: colors.muted, marginLeft: 6 }}>{p.likes || 0}</Text>
+                    </Pressable>
+                    {p.is_mine ? (
+                      <Pressable testID={`delete-${p.post_id}`} onPress={() => remove(p)} hitSlop={8}>
+                        <Ionicons name="trash-outline" size={16} color={colors.muted} />
+                      </Pressable>
+                    ) : (
+                      <>
+                        <Pressable testID={`report-${p.post_id}`} onPress={() => report(p)} hitSlop={8} style={{ flexDirection: 'row', alignItems: 'center', marginRight: 16 }}>
+                          <Ionicons name="flag-outline" size={15} color={colors.muted} />
+                          <Text style={{ color: colors.muted, marginLeft: 4, fontSize: 12 }}>Report</Text>
+                        </Pressable>
+                        <Pressable testID={`block-${p.post_id}`} onPress={() => block(p)} hitSlop={8} style={{ flexDirection: 'row', alignItems: 'center' }}>
+                          <Ionicons name="ban-outline" size={15} color={colors.muted} />
+                          <Text style={{ color: colors.muted, marginLeft: 4, fontSize: 12 }}>Block</Text>
+                        </Pressable>
+                      </>
+                    )}
+                  </View>
                 </Card>
               ))
             }
+            {!loading && hasMore && (
+              <Pressable testID="load-more-posts" onPress={loadMore} disabled={loadingMore} style={{ alignSelf: 'center', padding: 12 }}>
+                {loadingMore ? <ActivityIndicator color={colors.brand} /> : <Text style={{ color: colors.brandPrimary, fontWeight: '700' }}>Load more</Text>}
+              </Pressable>
+            )}
           </>
         )}
       </ScrollView>

@@ -14,6 +14,20 @@ type Period = 'daily' | 'weekly' | 'monthly';
 
 const DEFAULT_BG = 'https://images.unsplash.com/photo-1500382017468-9049fed747ef?w=1200';
 
+/** "120 kg · 40 lb" — quantities are never added across units. */
+function byUnit(m?: Record<string, number>) {
+  const e = Object.entries(m || {});
+  if (!e.length) return '0';
+  return e.map(([u, q]) => `${Math.round(q * 100) / 100} ${u}`).join(' · ');
+}
+
+function avgRateLabel(d: any, sym: string) {
+  const e = Object.entries(d?.avg_rate_by_unit || {});
+  if (!e.length) return `${sym}0`;
+  if (e.length === 1) return `${sym}${e[0][1]}/${e[0][0]}`;
+  return e.map(([u, r]) => `${sym}${r}/${u}`).join('  ');
+}
+
 export default function Dashboard() {
   const { colors, mode, toggle } = useTheme();
   const { user, logout } = useAuth();
@@ -22,17 +36,23 @@ export default function Dashboard() {
   const [period, setPeriod] = useState<Period>('monthly');
   const [data, setData] = useState<any>(null);
   const [loading, setLoading] = useState(true);
+  const [farmId, setFarmId] = useState<string | null>(null);
+  const [farms, setFarms] = useState<{ farm_id: string; name: string }[]>([]);
 
-  const load = useCallback(async (p: Period) => {
+  const load = useCallback(async (p: Period, f: string | null) => {
     setLoading(true);
     try {
-      const d = await api(`/dashboard?period=${p}`);
+      const [d, fs] = await Promise.all([
+        api(`/dashboard?period=${p}${f ? `&farm_id=${f}` : ''}`),
+        api('/farms'),
+      ]);
       setData(d);
+      setFarms(fs || []);
     } catch (e) { console.warn(e); }
     finally { setLoading(false); }
   }, []);
 
-  useFocusEffect(useCallback(() => { load(period); }, [load, period]));
+  useFocusEffect(useCallback(() => { load(period, farmId); }, [load, period, farmId]));
 
   const doLogout = async () => { await logout(); router.replace('/auth'); };
   const sym = data?.primary_symbol || '$';
@@ -80,7 +100,7 @@ export default function Dashboard() {
 
       <ScrollView
         contentContainerStyle={{ padding: 20, paddingBottom: 40 }}
-        refreshControl={<RefreshControl refreshing={loading} onRefresh={() => load(period)} tintColor={colors.brand} />}
+        refreshControl={<RefreshControl refreshing={loading} onRefresh={() => load(period, farmId)} tintColor={colors.brand} />}
       >
         <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8, paddingBottom: 4 }}>
           {(['daily', 'weekly', 'monthly'] as const).map(p => (
@@ -101,6 +121,27 @@ export default function Dashboard() {
           ))}
         </ScrollView>
 
+        {farms.length > 1 && (
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8, paddingTop: 8 }}>
+            {[{ farm_id: '', name: 'All farms' }, ...farms].map(f => {
+              const on = (farmId || '') === f.farm_id;
+              return (
+                <Pressable
+                  key={f.farm_id || 'all'}
+                  testID={`dash-farm-${f.farm_id || 'all'}`}
+                  onPress={() => setFarmId(f.farm_id || null)}
+                  style={{
+                    paddingHorizontal: 12, height: 30, borderRadius: 999, borderWidth: 1, justifyContent: 'center', flexShrink: 0,
+                    backgroundColor: on ? colors.brandTertiary : 'transparent', borderColor: on ? colors.brandTertiary : colors.border,
+                  }}
+                >
+                  <Text style={{ color: on ? colors.onBrandTertiary : colors.onSurface, fontSize: 13, fontWeight: '600' }}>{f.name}</Text>
+                </Pressable>
+              );
+            })}
+          </ScrollView>
+        )}
+
         {loading && !data ? (
           <ActivityIndicator color={colors.brand} style={{ marginTop: 40 }} />
         ) : (
@@ -111,7 +152,7 @@ export default function Dashboard() {
             </View>
             <View style={{ flexDirection: 'row', gap: 12, marginTop: 12 }}>
               <StatCard label="Profit" value={`${sym}${data?.profit ?? 0}`} accent={(data?.profit ?? 0) >= 0 ? colors.success : colors.error} testID="stat-profit" />
-              <StatCard label="Avg Rate" value={`${sym}${data?.avg_rate ?? 0}`} accent={colors.info} testID="stat-avg-rate" />
+              <StatCard label="Avg Rate" value={avgRateLabel(data, sym)} accent={colors.info} testID="stat-avg-rate" />
             </View>
 
             {(data?.low_stock_alerts?.length || 0) > 0 && (
@@ -143,8 +184,8 @@ export default function Dashboard() {
 
             <Card style={{ marginTop: 20 }} testID="card-quantities">
               <Text style={{ color: colors.muted, fontWeight: '600', marginBottom: 12 }}>QUANTITIES</Text>
-              <Row label="In stock" value={`${data?.total_quantity_stock ?? 0} units`} colors={colors} />
-              <Row label="Sold this period" value={`${data?.total_quantity_sold ?? 0} units`} colors={colors} />
+              <Row label="In stock" value={byUnit(data?.quantity_stock_by_unit)} colors={colors} />
+              <Row label="Sold this period" value={byUnit(data?.quantity_sold_by_unit)} colors={colors} />
               <Row label="Sales count" value={`${data?.sales_count ?? 0}`} colors={colors} />
               <Row label="Produce items" value={`${data?.produce_count ?? 0}`} colors={colors} last />
             </Card>

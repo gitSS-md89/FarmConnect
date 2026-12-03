@@ -1,8 +1,6 @@
 import React, { createContext, useContext, useEffect, useState, useCallback } from 'react';
 import { api, getToken, saveToken, clearToken } from '@/src/lib/api';
-import * as WebBrowser from 'expo-web-browser';
-import * as Linking from 'expo-linking';
-import { Platform } from 'react-native';
+import { loadLiveRates } from '@/src/lib/currency';
 
 export type User = {
   user_id: string;
@@ -10,6 +8,9 @@ export type User = {
   name: string;
   picture?: string | null;
   provider?: string;
+  primary_currency?: string;
+  background_image?: string | null;
+  blocked_users?: string[];
   subscription?: { active: boolean; plan?: string | null; renews_at?: string | null };
 };
 
@@ -19,8 +20,10 @@ type AuthCtx = {
   login: (email: string, password: string) => Promise<void>;
   register: (name: string, email: string, password: string) => Promise<void>;
   logout: () => Promise<void>;
-  loginWithGoogle: () => Promise<void>;
+  loginWithGoogle: (idToken: string) => Promise<void>;
   refresh: () => Promise<void>;
+  setSession: (token: string, user: User) => Promise<void>;
+  clearSession: () => Promise<void>;
 };
 
 const Ctx = createContext<AuthCtx | null>(null);
@@ -43,20 +46,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     (async () => {
-      // Web: check for session_id in URL hash/query
-      if (Platform.OS === 'web' && typeof window !== 'undefined') {
-        const hash = window.location.hash || '';
-        const search = window.location.search || '';
-        const m = hash.match(/session_id=([^&]+)/) || search.match(/session_id=([^&]+)/);
-        if (m) {
-          try {
-            const r = await api('/auth/google/session', { method: 'POST', body: JSON.stringify({ session_id: m[1] }) });
-            await saveToken(r.token);
-            setUser(r.user);
-            window.history.replaceState(null, '', window.location.pathname);
-          } catch (e) { console.warn(e); }
-        }
-      }
+      loadLiveRates(() => api('/fx/rates'));
       await refresh();
       setLoading(false);
     })();
@@ -80,26 +70,26 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setUser(null);
   };
 
-  const loginWithGoogle = async () => {
-    const redirect = Platform.OS === 'web'
-      ? (typeof window !== 'undefined' ? window.location.origin + '/' : '/')
-      : Linking.createURL('auth');
-    const authUrl = `https://auth.emergentagent.com/?redirect=${encodeURIComponent(redirect)}`;
-    if (Platform.OS === 'web') {
-      if (typeof window !== 'undefined') window.location.href = authUrl;
-      return;
-    }
-    const result = await WebBrowser.openAuthSessionAsync(authUrl, redirect);
-    if (result.type !== 'success' || !result.url) return;
-    const m = result.url.match(/session_id=([^&]+)/);
-    if (!m) return;
-    const r = await api('/auth/google/session', { method: 'POST', body: JSON.stringify({ session_id: m[1] }) });
+  const loginWithGoogle = async (idToken: string) => {
+    const r = await api('/auth/google', { method: 'POST', body: JSON.stringify({ id_token: idToken }) });
     await saveToken(r.token);
     setUser(r.user);
   };
 
+  /** Store a token + user returned by the API (password reset / change). */
+  const setSession = async (token: string, u: User) => {
+    await saveToken(token);
+    setUser(u);
+  };
+
+  /** Forget the session locally without calling the API (e.g. after account deletion). */
+  const clearSession = async () => {
+    await clearToken();
+    setUser(null);
+  };
+
   return (
-    <Ctx.Provider value={{ user, loading, login, register, logout, loginWithGoogle, refresh }}>
+    <Ctx.Provider value={{ user, loading, login, register, logout, loginWithGoogle, refresh, setSession, clearSession }}>
       {children}
     </Ctx.Provider>
   );

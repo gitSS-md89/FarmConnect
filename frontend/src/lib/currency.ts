@@ -50,13 +50,37 @@ const LOCATION_MAP: [string[], string][] = [
   [['switzerland','zurich','geneva'], 'CHF'],
 ];
 
+const escapeRe = (x: string) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const PATTERNS: [RegExp, string][] = LOCATION_MAP.flatMap(([keys, code]) =>
+  keys.map(k => [new RegExp(`(?<![a-z])${escapeRe(k.trim())}(?![a-z])`, 'g'), code] as [RegExp, string]));
+
+/** Whole-word match, preferring the right-most place name ("City, Region, Country"). Mirrors the server. */
 export function detectCurrency(location?: string | null): string | null {
   if (!location) return null;
   const low = location.toLowerCase();
-  for (const [keys, code] of LOCATION_MAP) {
-    for (const k of keys) if (low.includes(k)) return code;
+  let best: [number, number, string] | null = null;
+  for (const [re, code] of PATTERNS) {
+    re.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(low))) {
+      const cand: [number, number, string] = [m.index + m[0].length, m[0].length, code];
+      if (!best || cand[0] > best[0] || (cand[0] === best[0] && cand[1] > best[1])) best = cand;
+    }
   }
-  return null;
+  return best ? best[2] : null;
+}
+
+/** Replace the built-in rates with the server's live daily rates (FR-23). Safe to call often. */
+let ratesLoaded = false;
+export async function loadLiveRates(fetchRates: () => Promise<{ rates: Record<string, number> }>) {
+  if (ratesLoaded) return;
+  try {
+    const r = await fetchRates();
+    for (const [code, v] of Object.entries(r.rates || {})) {
+      if (typeof v === 'number' && v > 0) FX_RATES_PER_USD[code] = v;
+    }
+    ratesLoaded = true;
+  } catch {}
 }
 
 export const UNITS = ['kg', 'g', 'tonne', 'quintal', 'lb', 'oz', 'bushel', 'crate', 'bag', 'liter', 'piece'];

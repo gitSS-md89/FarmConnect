@@ -2,12 +2,13 @@ import React, { useState } from 'react';
 import { View, Text, Pressable, ScrollView, StyleSheet, ActivityIndicator, Image } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
-import * as ImagePicker from 'expo-image-picker';
+import { pickImage } from '@/src/lib/image';
 import { useTheme } from '@/src/theme/ThemeContext';
 import { useAuth } from '@/src/auth/AuthContext';
 import { api } from '@/src/lib/api';
 import { ALL_CURRENCIES, CURRENCY_SYMBOLS } from '@/src/lib/currency';
 import { ScreenHeader, Card } from '@/src/ui/components';
+import { AccountSection } from '@/src/ui/AccountSection';
 
 export default function Settings() {
   const { colors, mode, setMode } = useTheme();
@@ -28,18 +29,15 @@ export default function Settings() {
 
   const pickAndUpload = async (kind: 'picture' | 'background') => {
     setError(null);
-    const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
-    if (!perm.granted) { setError('Photo library permission needed'); return; }
-    const opts: ImagePicker.ImagePickerOptions = kind === 'picture'
-      ? { mediaTypes: ImagePicker.MediaTypeOptions.Images, quality: 0.5, allowsEditing: true, aspect: [1, 1], base64: true }
-      : { mediaTypes: ImagePicker.MediaTypeOptions.Images, quality: 0.6, allowsEditing: true, aspect: [16, 9], base64: true };
-    const r = await ImagePicker.launchImageLibraryAsync(opts);
-    if (r.canceled || !r.assets?.[0]?.base64) return;
-    const b64 = `data:image/jpeg;base64,${r.assets[0].base64}`;
+    const picked = await pickImage(kind === 'picture'
+      ? { aspect: [1, 1], maxSize: 512 }
+      : { aspect: [16, 9], maxSize: 1280 });
+    if (!picked) return;
+    if ('error' in picked) { setError(picked.error); return; }
     setUploading(kind);
     try {
       const payload: any = {};
-      payload[kind === 'picture' ? 'picture' : 'background_image'] = b64;
+      payload[kind === 'picture' ? 'picture' : 'background_image'] = picked.dataUrl;
       await api('/users/me/settings', { method: 'PATCH', body: JSON.stringify(payload) });
       await refresh();
     } catch (e: any) { setError(e.message || 'Upload failed'); }
@@ -215,6 +213,8 @@ export default function Settings() {
             Each farm has its own currency, default unit, and logo. Open a farm and tap the settings icon to edit.
           </Text>
         </Card>
+
+        <AccountSection />
 
         <Pressable testID="settings-logout" onPress={doLogout} style={{ marginTop: 24, paddingVertical: 14, borderRadius: 12, alignItems: 'center', backgroundColor: colors.surfaceSecondary, borderColor: colors.border, borderWidth: 1 }}>
           <Text style={{ color: colors.error, fontWeight: '700' }}>Log Out</Text>
